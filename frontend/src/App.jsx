@@ -7,15 +7,21 @@ import Graph from './components/Graph.jsx';
 import Rules from './components/Rules.jsx';
 import Actions from './components/Actions.jsx';
 import Workbench from './components/Workbench.jsx';
+import Cargo from './components/Cargo.jsx';
 import Objects from './components/Objects.jsx';
+import ObjectSets from './components/ObjectSets.jsx';
 import Audit from './components/Audit.jsx';
+import GlobalSearch from './components/GlobalSearch.jsx';
 
 const TABS = [
   { id: 'graph', group: '配置面', label: '本体图谱' },
   { id: 'rules', group: '配置面', label: '规则三联体' },
   { id: 'actions', group: '配置面', label: '动作定义' },
+  { id: 'decision-tables', group: '配置面', label: '决策表' },
   { id: 'work', group: '用户面', label: '延期工作台' },
+  { id: 'cargo', group: '用户面', label: '货在哪' },
   { id: 'objects', group: '用户面', label: '对象浏览器' },
+  { id: 'object-sets', group: '用户面', label: '对象集' },
   { id: 'audit', group: '用户面', label: '审计日志' },
 ];
 
@@ -161,11 +167,11 @@ export default function App() {
             {!draftApiReady && draft && <Badge tone="red">草稿 API 未就绪 · 本地预览</Badge>}
           </p>
         </div>
+        <GlobalSearch onOpenObject={openObject} />
         <div className="header-actions">
           <button className="btn" onClick={() => setVersionsOpen(true)}>版本历史 / 回滚</button>
-          <button className="btn primary" onClick={() => setPublishOpen(true)}
-            disabled={!draftDirty && draftApiReady}>
-            发布草稿
+          <button className="btn primary" onClick={() => setPublishOpen(true)}>
+            发布草稿{draftDirty ? '（有变更）' : ''}
           </button>
           <button className="btn ghost" onClick={reset}>重置种子数据</button>
         </div>
@@ -201,16 +207,28 @@ export default function App() {
               <Actions ontology={draft.ontology} rules={draft.rules}
                 mutate={mutate} notify={notify} />
             )}
+            {tab === 'decision-tables' && (
+              <iframe title="决策表试跑" src="/static/decision-tables.html"
+                style={{ width: '100%', height: '70vh', border: 'none' }} />
+            )}
             {tab === 'work' && (
               <Workbench refreshKey={userRefreshKey} notify={notify}
                 onOpenObject={openObject} />
+            )}
+            {tab === 'cargo' && (
+              <Cargo refreshKey={userRefreshKey} notify={notify} />
             )}
             {tab === 'objects' && (
               <Objects ontology={published.ontology} refreshKey={userRefreshKey}
                 jumpTarget={objectJump} />
             )}
+            {tab === 'object-sets' && (
+              <ObjectSets ontology={published.ontology}
+                refreshKey={userRefreshKey} notify={notify}
+                onOpenObject={openObject} />
+            )}
             {tab === 'audit' && (
-              <Audit refreshKey={userRefreshKey}
+              <Audit refreshKey={userRefreshKey} notify={notify}
                 actionNames={Object.fromEntries(
                   published.ontology.action_types.map((a) => [a.id, a.display_name]))} />
             )}
@@ -234,27 +252,112 @@ export default function App() {
   );
 }
 
+const DIFF_SECTIONS = [
+  ['object_types', '对象类型'], ['link_types', '链接类型'],
+  ['action_types', '动作定义'], ['rules', '规则'],
+];
+
+function fmtDiffValue(v) {
+  if (v === undefined || v === null) return '（无）';
+  const text = typeof v === 'string' ? v : JSON.stringify(v);
+  return text.length > 140 ? `${text.slice(0, 140)}…` : text;
+}
+
+// 发布前差异：草稿 vs 已发布（GET /api/definitions/diff），
+// 新增/删除/字段级变更逐条列出，确认无误再发布。
+function DraftDiff({ diff, error }) {
+  if (error) return <p className="msg err">差异加载失败：{error}</p>;
+  if (!diff) return <p className="hint">正在计算草稿与已发布版的差异…</p>;
+  const { summary, sections, meta_changes: metaChanges } = diff;
+  if (!summary.total) {
+    return <p className="msg ok">草稿与已发布版本 v{diff.published_version_id} 完全一致，没有待发布变更。</p>;
+  }
+  return (
+    <div className="diff-box">
+      <p>
+        相对已发布版本 <b>v{diff.published_version_id}</b>：
+        <Badge tone="green">新增 {summary.added}</Badge>
+        <Badge tone="amber">变更 {summary.changed}</Badge>
+        <Badge tone="red">删除 {summary.removed}</Badge>
+      </p>
+      {DIFF_SECTIONS.map(([key, label]) => {
+        const s = sections[key];
+        if (!s || (!s.added.length && !s.removed.length && !s.changed.length)) return null;
+        return (
+          <div key={key} className="diff-section">
+            <h4>{label}</h4>
+            {s.added.map((i) => (
+              <p key={`a-${i.id}`} className="diff-line">
+                <Badge tone="green">新增</Badge>{i.display_name} <code>{i.id}</code>
+              </p>
+            ))}
+            {s.removed.map((i) => (
+              <p key={`r-${i.id}`} className="diff-line">
+                <Badge tone="red">删除</Badge>{i.display_name} <code>{i.id}</code>
+              </p>
+            ))}
+            {s.changed.map((i) => (
+              <div key={`c-${i.id}`} className="diff-line">
+                <Badge tone="amber">变更</Badge>{i.display_name} <code>{i.id}</code>
+                <ul className="diff-changes">
+                  {i.changes.map((c, idx) => (
+                    <li key={idx}>
+                      <code>{c.path}</code>：<span className="diff-before">{fmtDiffValue(c.before)}</span>
+                      {' → '}<span className="diff-after">{fmtDiffValue(c.after)}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ))}
+          </div>
+        );
+      })}
+      {metaChanges?.length > 0 && (
+        <div className="diff-section">
+          <h4>本体元信息</h4>
+          <ul className="diff-changes">
+            {metaChanges.map((c, idx) => (
+              <li key={idx}><code>{c.path}</code>：
+                <span className="diff-before">{fmtDiffValue(c.before)}</span>
+                {' → '}<span className="diff-after">{fmtDiffValue(c.after)}</span></li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function PublishModal({ draftDirty, draftApiReady, onClose, onPublish }) {
   const [note, setNote] = useState('');
   const [busy, setBusy] = useState(false);
+  const [diff, setDiff] = useState(null);
+  const [diffError, setDiffError] = useState(null);
+  useEffect(() => {
+    api('/api/definitions/diff').then((res) => {
+      if (ok(res)) setDiff(res.data);
+      else setDiffError(errText(res));
+    });
+  }, []);
   return (
-    <Modal title="发布草稿" onClose={onClose}>
+    <Modal title="发布草稿 · 发布前差异" onClose={onClose} wide>
       {!draftApiReady && (
         <p className="msg err">草稿 API 未就绪（GET /api/draft 不可用），当前编辑只是本地预览，
           发布请求大概率会失败；等后端草稿接口上线后再发布。</p>
       )}
-      {draftApiReady && !draftDirty && <p className="hint">草稿与已发布版本一致，没有未发布变更。</p>}
+      <DraftDiff diff={diff} error={diffError} />
       <p className="hint">发布后配置面草稿成为新的已发布版本，用户面（工作台 / 对象浏览器 / 审计）随即按新定义运行。</p>
       <Field label="发布说明 note">
         <input autoFocus value={note} placeholder="如：新增仓库对象，改期规则收紧到 5 天"
           onChange={(e) => setNote(e.target.value)} />
       </Field>
       <div className="btn-row">
-        <button className="btn primary" disabled={busy}
+        <button className="btn primary" disabled={busy || (draftApiReady && !draftDirty)}
           onClick={async () => { setBusy(true); await onPublish(note); setBusy(false); }}>
           确认发布
         </button>
         <button className="btn" onClick={onClose}>取消</button>
+        {draftApiReady && !draftDirty && <span className="hint">无变更，无需发布</span>}
       </div>
     </Modal>
   );

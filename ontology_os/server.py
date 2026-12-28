@@ -10,6 +10,7 @@ API 一览（前端与 tests 都走这组接口）：
   GET  /api/ontology                  已发布本体图谱（对象/链接/动作/表/join）
   GET  /api/objects?type=&q=          对象列表（q 任一字段模糊搜索）
   GET  /api/objects/<type>/<id>       对象详情 + 关联对象（PO 附 derived）
+  GET  /api/search?q=&limit=          全局搜索：跨对象类型分组命中+命中字段
   POST /api/traverse                  {type,id,depth,limit,direction,format}
                                       通用链接遍历（tree/flat，见 docs/）
   GET  /api/rules                     已发布规则三联体列表（含中文投影）
@@ -28,9 +29,11 @@ API 一览（前端与 tests 都走这组接口）：
   POST /api/object-sets/<id>/batch-action {action_id, params, dry_run}
                                       批量处置：dry_run 预检规则，执行逐条报结果
   GET  /api/audit                     审计日志
+  GET  /api/audit.csv?action=&outcome= 审计导出 CSV（可按动作/结果筛选）
   POST /api/reset                     全重置（定义回 v1、数据回种子）
   -- 配置面：草稿编辑不影响运行时，发布后生效（§4.3）--
   GET  /api/definitions/versions      {published_version_id, versions, draft_dirty}
+  GET  /api/definitions/diff          草稿 vs 已发布差异（发布前展示）
   GET  /api/draft                     {ontology, rules} 草稿定义
   POST /api/draft/object-types        {object_type} 新增（id 重复 422）
   PUT  /api/draft/object-types/<id>   {object_type} 更新（不存在 404）
@@ -68,8 +71,10 @@ def required_permission(method, path):
         return None
     if path == "/api/health":
         return None
-    if path == "/api/audit":
+    if path in ("/api/audit", "/api/audit.csv"):
         return "audit"
+    if path == "/api/definitions/diff":
+        return "config"  # 含未发布草稿定义，与草稿读同口径
     if path == "/api/reset":
         return "reset"
     if path in ("/api/definitions/publish", "/api/definitions/rollback"):
@@ -108,6 +113,16 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _download(self, text, filename, content_type):
+        body = text.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Disposition",
+                         f'attachment; filename="{filename}"')
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -210,11 +225,18 @@ class Handler(BaseHTTPRequestHandler):
                 if detail is None:
                     return self._json({"error": "对象不存在"}, 404)
                 return self._json(detail)
+            if path == "/api/search":
+                return self._json(STORE.global_search(
+                    (query.get("q") or [""])[0],
+                    limit=(query.get("limit") or [50])[0]))
             if path == "/api/rules":
                 return self._json({"rules": [STORE.rule_view(r) for r in STORE.rules],
                                    "engine": rule_engine.ENGINE})
             if path == "/api/workbench":
                 return self._json(STORE.workbench())
+            if path == "/api/cargo-tracking":
+                return self._json(STORE.cargo_tracking(
+                    (query.get("q") or [None])[0]))
             if path == "/api/object-sets":
                 return self._json({"object_sets": STORE.list_object_sets()})
             if path.startswith("/api/object-sets/"):
@@ -222,8 +244,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(STORE.evaluate_object_set(set_id))
             if path == "/api/audit":
                 return self._json({"audit": STORE.audit})
+            if path == "/api/audit.csv":
+                return self._download(
+                    STORE.audit_csv(
+                        action=(query.get("action") or [None])[0],
+                        outcome=(query.get("outcome") or [None])[0]),
+                    "ontology-os-audit.csv", "text/csv; charset=utf-8")
             if path == "/api/definitions/versions":
                 return self._json(STORE.versions_view())
+            if path == "/api/definitions/diff":
+                return self._json(STORE.draft_diff())
             if path == "/api/draft":
                 return self._json(STORE.draft_view())
             return self._json({"error": f"not found: {path}"}, 404)

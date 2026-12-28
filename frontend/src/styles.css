@@ -245,3 +245,40 @@ th { color: var(--muted); font-weight: 600; }
 .modal.wide { max-width: 760px; }
 .modal-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
 .modal-head h3 { margin: 0; }
+
+/* ---------- 全局搜索 ---------- */
+.b-green { background: #12331f; color: #a9e8bf; }
+.global-search { position: relative; flex: 1 1 320px; max-width: 460px; padding-top: 4px; }
+.global-search > input { padding: 8px 12px; font-size: 14px; }
+.search-dropdown {
+  position: absolute; top: calc(100% + 6px); left: 0; right: 0; z-index: 55;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+  box-shadow: 0 18px 50px rgba(0,0,0,.55); padding: 10px 12px;
+  max-height: 70vh; overflow-y: auto;
+}
+.search-group { margin-bottom: 8px; }
+.search-group-head { margin: 6px 0 4px; color: var(--muted); font-size: 13px; font-weight: 600; }
+.search-hit {
+  display: flex; flex-direction: column; gap: 1px; width: 100%; text-align: left;
+  background: transparent; border: 1px solid transparent; border-radius: 8px;
+  padding: 7px 10px; cursor: pointer; color: var(--text); font-size: 14px;
+}
+.search-hit:hover { background: var(--panel-2); border-color: var(--accent); }
+.search-hit-title { font-weight: 600; }
+
+/* ---------- 发布前差异 ---------- */
+.diff-box {
+  background: #0e1830; border: 1px solid #1e2c4a; border-radius: 10px;
+  padding: 12px 14px; margin: 10px 0; max-height: 52vh; overflow-y: auto;
+}
+.diff-box > p { margin: 0 0 6px; }
+.diff-section h4 { margin: 12px 0 6px; }
+.diff-line { margin: 5px 0; }
+.diff-changes { margin: 4px 0 8px; padding-left: 22px; color: #c9d6ec; }
+.diff-changes li { margin: 3px 0; word-break: break-all; }
+.diff-before { color: var(--red); text-decoration: line-through; }
+.diff-after { color: var(--green); }
+
+/* ---------- 对象集 ---------- */
+.btn-row select { width: auto; }
+.btn-row .search { width: auto; flex: 0 1 220px; }

@@ -33,6 +33,30 @@ export const put = (path, body) =>
   api(path, { method: 'PUT', body: JSON.stringify(body ?? {}) });
 export const del = (path) => api(path, { method: 'DELETE' });
 
+// 带 token 下载文件（如审计 CSV）：fetch 拿 blob 再触发浏览器保存，
+// 不能用裸链接，否则鉴权头带不上。返回 {ok, error}。
+export async function download(path, filename) {
+  try {
+    const token = localStorage.getItem('ontology_os_token');
+    const r = await fetch(path, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!r.ok) {
+      const data = await r.json().catch(() => ({}));
+      return { ok: false, error: data.error || `下载失败（HTTP ${r.status}）` };
+    }
+    const url = URL.createObjectURL(await r.blob());
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: `下载失败：${e.message}` };
+  }
+}
+
 export const ok = (res) => res.status >= 200 && res.status < 300;
 export const errText = (res, fallback = '请求失败') => {
   const base = res?.data?.error || `${fallback}（HTTP ${res?.status ?? '?'}）`;

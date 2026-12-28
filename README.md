@@ -59,7 +59,8 @@ MCP 网关（只读工具 + 动作提议 + 审批，写不直改数据）见
   可回滚到任一历史版本（数据 edits 与审计不回滚，靠补偿动作，符合架构 §4.3）。
 - **用户面**：延期工作台（KPI、风险队列、延期风险分/齐套率派生函数拆解、催交/
   改期/升级处置，规则拒绝时展示语文原文与中文投影）、对象浏览器（类型切换、搜索、
-  详情含关联对象）、审计日志（筛选）。
+  详情含关联对象）、审计日志（筛选 + 导出 CSV）、顶栏全局搜索（跨对象类型分组命中、
+  点击跳详情）；发布弹窗先展示草稿 vs 已发布差异（新增/删除/字段级变更）再确认。
 
 ## 走查：配置面 → 发布 → 用户面（约 5 分钟）
 
@@ -116,6 +117,7 @@ MCP 网关（只读工具 + 动作提议 + 审批，写不直改数据）见
 | `GET /api/ontology` | 已发布本体图谱（对象/链接/动作/表/join） |
 | `GET /api/objects?type=&q=` | 对象列表（q 任一字段模糊搜索） |
 | `GET /api/objects/<type>/<id>` | 对象详情 + 关联对象 + derived |
+| `GET /api/search?q=&limit=` | 全局搜索：跨对象类型分组命中 + 命中字段（顶栏入口） |
 | `GET /api/rules` | 已发布规则三联体（含中文投影） |
 | `POST /api/rules/<id>/try` `{context}` | 规则试跑 |
 | `POST /api/rules/validate` `{expression}` | 表达式校验/诊断 |
@@ -126,12 +128,14 @@ MCP 网关（只读工具 + 动作提议 + 审批，写不直改数据）见
 | `POST /api/object-sets/preview`、`POST /api/object-sets/<id>/evaluate` | 对象集求值（预览不保存 / 已保存按当前数据） |
 | `POST /api/object-sets/<id>/batch-action` `{action_id, params, dry_run}` | 对象集批量处置（dry_run 预检规则，执行逐条报结果） |
 | `GET /api/audit` | 审计日志（需 audit 权限；演示模式回环可用） |
+| `GET /api/audit.csv?action=&outcome=` | 审计导出 CSV（可按动作/结果筛选，界面「导出 CSV」按钮） |
 | `GET /api/draft` | 草稿定义（ontology + rules） |
 | `POST/PUT/DELETE /api/draft/object-types[/<id>]` | 草稿对象类型增改删（有链接引用拒绝删） |
 | `POST/DELETE /api/draft/link-types[/<id>]` | 草稿链接增删 |
 | `POST/PUT/DELETE /api/draft/rules[/<id>]` | 草稿规则增改删 |
 | `PUT /api/draft/action-types/<id>` | 草稿动作定义编辑 |
 | `GET /api/definitions/versions` | 版本列表 + 已发布指针 + 草稿脏标记 |
+| `GET /api/definitions/diff` | 草稿 vs 已发布差异（发布弹窗展示新增/删除/字段级变更） |
 | `POST /api/definitions/publish` `{note}` | 校验并发布草稿为新版本 |
 | `POST /api/definitions/rollback` `{version_id}` | 版本指针切回历史版本 |
 | `POST /api/reset` | 全重置回种子（定义 v1 + 清审计） |

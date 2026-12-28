@@ -23,7 +23,7 @@ class TestLinkJoinKeyAtDraftSave(unittest.TestCase):
     def setUp(self):
         self.store = Store()
         # 两个互不带对方主键同名属性的新类型：连接键无法推导
-        for tid, pk in (("warehouse", "wh_code"), ("carrier", "carrier_code")):
+        for tid, pk in (("warehouse", "wh_code"), ("haulier", "haulier_code")):
             self.store.add_draft_object_type({
                 "id": tid, "display_name": tid, "primary_key": pk,
                 "properties": [{"id": pk, "display_name": "编号",
@@ -34,45 +34,45 @@ class TestLinkJoinKeyAtDraftSave(unittest.TestCase):
     def test_underivable_link_rejected_at_save_with_remedy(self):
         with self.assertRaises(ValidationError) as cm:
             self.store.add_draft_link_type(
-                _link("wh_carrier", "warehouse", "carrier"))
+                _link("wh_haulier", "warehouse", "haulier"))
         msg = str(cm.exception)
         self.assertIn("无法推导连接键", msg)
         self.assertIn("补救", msg)
         ids = [l["id"] for l in
                self.store.draft_view()["ontology"]["link_types"]]
-        self.assertNotIn("wh_carrier", ids)  # 未进草稿，不拖到发布
+        self.assertNotIn("wh_haulier", ids)  # 未进草稿，不拖到发布
 
     def test_explicit_join_key_saves(self):
         result = self.store.add_draft_link_type(_link(
-            "wh_carrier", "warehouse", "carrier",
+            "wh_haulier", "warehouse", "haulier",
             {"kind": "foreign_key", "from_property": "ref_code",
-             "to_property": "carrier_code"}))
+             "to_property": "haulier_code"}))
         self.assertTrue(result["ok"])
 
     def test_half_join_key_and_unknown_property_rejected(self):
         with self.assertRaises(ValidationError) as cm:
             self.store.add_draft_link_type(_link(
-                "half_key", "warehouse", "carrier",
+                "half_key", "warehouse", "haulier",
                 {"kind": "foreign_key", "from_property": "ref_code"}))
         self.assertIn("成对", str(cm.exception))
         with self.assertRaises(ValidationError) as cm:
             self.store.add_draft_link_type(_link(
-                "bad_key", "warehouse", "carrier",
+                "bad_key", "warehouse", "haulier",
                 {"kind": "foreign_key", "from_property": "nope",
-                 "to_property": "carrier_code"}))
+                 "to_property": "haulier_code"}))
         self.assertIn("不是对象类型", str(cm.exception))
 
     def test_join_table_missing_columns_rejected_at_save(self):
         with self.assertRaises(ValidationError) as cm:
             self.store.add_draft_link_type(_link(
-                "wh_carrier_m2m", "warehouse", "carrier",
-                {"kind": "join_table", "table": "wh_carrier_rel"}))
+                "wh_haulier_m2m", "warehouse", "haulier",
+                {"kind": "join_table", "table": "wh_haulier_rel"}))
         self.assertIn("from_column", str(cm.exception))
         self.assertIn("补救", str(cm.exception))
         result = self.store.add_draft_link_type(_link(
-            "wh_carrier_m2m", "warehouse", "carrier",
-            {"kind": "join_table", "table": "wh_carrier_rel",
-             "from_column": "wh_code", "to_column": "carrier_code"}))
+            "wh_haulier_m2m", "warehouse", "haulier",
+            {"kind": "join_table", "table": "wh_haulier_rel",
+             "from_column": "wh_code", "to_column": "haulier_code"}))
         self.assertTrue(result["ok"])
 
     def test_derivable_link_still_saves_without_keys(self):

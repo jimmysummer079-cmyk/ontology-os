@@ -21,7 +21,9 @@
 
 import contextlib
 import copy
+import csv
 import hashlib
+import io
 import json
 import threading
 from datetime import date
@@ -218,6 +220,68 @@ class Store:
             if type_id == "purchase_order":
                 detail["derived"] = self._derived_for_po(obj)
             return detail
+
+    def global_search(self, q, limit=50):
+        """全局搜索（用户面）：跨全部对象类型按任一标量字段模糊匹配。
+
+        结果按类型分组，组内排序：主键/标题精确命中 > 前缀命中 >
+        包含命中；matched_fields 说明命中在哪个字段，界面据此展示
+        命中原因，点击跳对象浏览器详情。limit 为总条数上限（1~200）。
+        """
+        with self._lock:
+            needle = str(q or "").strip().lower()
+            try:
+                limit = int(limit)
+            except (TypeError, ValueError):
+                limit = 50
+            limit = max(1, min(limit, 200))
+            if not needle:
+                return {"q": q or "", "total": 0, "groups": []}
+            groups, total = [], 0
+            for ot in self.ontology["object_types"]:
+                pk_field = ot.get("primary_key")
+                title_field = ot.get("title_key") or pk_field
+                prop_names = {p["id"]: p.get("display_name") or p["id"]
+                              for p in ot.get("properties", [])}
+                hits = []
+                for obj in self.objects.get(ot["id"], []):
+                    matched = [
+                        {"field": k,
+                         "display_name": prop_names.get(k, k),
+                         "value": v}
+                        for k, v in obj.items()
+                        if v is not None and not isinstance(v, (dict, list))
+                        and needle in str(v).lower()]
+                    if not matched:
+                        continue
+                    pk, title = obj.get(pk_field), obj.get(title_field)
+                    rank = 2
+                    for candidate in (pk, title):
+                        text = str(candidate or "").lower()
+                        if text == needle:
+                            rank = min(rank, 0)
+                        elif text.startswith(needle):
+                            rank = min(rank, 1)
+                    hits.append((rank, str(pk), {
+                        "id": pk, "title": title if title is not None else pk,
+                        "matched_fields": matched,
+                        "object": copy.deepcopy(obj)}))
+                if not hits:
+                    continue
+                hits.sort(key=lambda h: (h[0], h[1]))
+                results = [h[2] for h in hits]
+                total += len(results)
+                groups.append({"object_type": ot["id"],
+                               "display_name": ot.get("display_name") or ot["id"],
+                               "count": len(results), "results": results})
+            # 总量截断：按分组顺序保留，count/total 仍报真实命中数
+            remaining = limit
+            for group in groups:
+                group["results"] = group["results"][:remaining]
+                remaining -= len(group["results"])
+            return {"q": q, "total": total,
+                    "returned": sum(len(g["results"]) for g in groups),
+                    "groups": [g for g in groups if g["results"]]}
 
     # ---------------------------------------------------------- 对象集（阶段 1）
     # 定义按已发布本体校验（类型/属性必须存在），保存的是定义不是命中
@@ -448,6 +512,93 @@ class Store:
             return {"delayed_orders": rows, "rule_engine": rule_engine.ENGINE,
                     "published_version_id": self.published_version_id}
 
+    # -------------------------------------------------- 样例④ 货在哪
+    _CARGO_LIFECYCLE = ["booked", "picked_up", "loaded", "land_transit",
+                        "on_vessel", "arrived_port", "customs",
+                        "delivering", "delivered", "settled"]
+
+    def cargo_tracking(self, query=None):
+        """用户面「货在哪」聚合（样例④种子版）：按箱单号查当前位置/
+        运输方式/ETA/全生命周期时间线；外部事件命中 + ETA 预警规则
+        生成待决策队列（人不决策不自动改路径）。"""
+        with self._lock:
+            rule = self.rule("cargo_eta_warning")
+            ports = {o["port_code"]: o
+                     for o in self.objects.get("port", [])}
+            carriers = {o["carrier_code"]: o
+                        for o in self.objects.get("carrier", [])}
+            containers = {o["container_no"]: o for o in
+                          self.objects.get("shipping_container", [])}
+            events = self.objects.get("tracking_event", [])
+            external = [e for e in self.objects.get("external_event", [])
+                        if e.get("active")]
+            shipments, queue = [], []
+            for cargo in self.objects.get("cargo_shipment", []):
+                if query and query.lower() not in \
+                        cargo["shipment_no"].lower() and query.lower() \
+                        not in cargo.get("container_no", "").lower():
+                    continue
+                timeline_events = sorted(
+                    (e for e in events
+                     if e.get("shipment_no") == cargo["shipment_no"]),
+                    key=lambda e: e.get("occurred_at") or "")
+                by_node = {e["event_type"]: e for e in timeline_events}
+                current_idx = self._CARGO_LIFECYCLE.index(
+                    cargo["status"]) if cargo.get("status") in \
+                    self._CARGO_LIFECYCLE else -1
+                timeline = []
+                for idx, node in enumerate(self._CARGO_LIFECYCLE):
+                    event = by_node.get(node)
+                    state = ("current" if idx == current_idx else
+                             "done" if event or idx < current_idx
+                             else "pending")
+                    timeline.append({
+                        "node": node, "state": state,
+                        "location": event.get("location") if event else None,
+                        "occurred_at": event.get("occurred_at")
+                        if event else None,
+                        "planned_at": event.get("planned_at")
+                        if event else None,
+                        "source": event.get("source") if event else None})
+                hits = [copy.deepcopy(e) for e in external
+                        if e.get("port_code") in
+                        (cargo.get("destination_port"),
+                         cargo.get("origin_port"))]
+                warning = bool(rule) and bool(rule_engine.evaluate(
+                    rule["expression"], {"cargo": cargo}))
+                entry = {
+                    "cargo": copy.deepcopy(cargo),
+                    "container": copy.deepcopy(
+                        containers.get(cargo.get("container_no"))),
+                    "carrier": copy.deepcopy(
+                        carriers.get(cargo.get("carrier_code"))),
+                    "destination": copy.deepcopy(
+                        ports.get(cargo.get("destination_port"))),
+                    "timeline": timeline,
+                    "external_events": hits,
+                    "eta_warning": warning,
+                    "warning_rule": ({"id": rule["id"],
+                                      "prose_zh": rule.get("prose_zh")}
+                                     if rule else None),
+                }
+                shipments.append(entry)
+                if (warning or hits) and \
+                        cargo.get("decision_status") == "pending":
+                    queue.append({
+                        "shipment_no": cargo["shipment_no"],
+                        "status": cargo.get("status"),
+                        "eta": cargo.get("eta"),
+                        "eta_delay_days": cargo.get("eta_delay_days"),
+                        "rule_id": rule["id"] if rule else None,
+                        "rule_prose_zh": rule.get("prose_zh") if rule
+                        else None,
+                        "external_events": hits,
+                        "suggested_decisions": ["rerouted",
+                                                "customer_notified",
+                                                "escalated"]})
+            return {"shipments": shipments, "decision_queue": queue,
+                    "published_version_id": self.published_version_id}
+
     # ---------------------------------------------------------- 草稿/版本（配置面）
     def draft_dirty(self):
         return (_canonical(self._draft_ontology) != _canonical(self.ontology)
@@ -465,6 +616,83 @@ class Store:
                     "rules": [self.rule_view(r) for r in self._draft_rules],
                     "published_version_id": self.published_version_id,
                     "draft_dirty": self.draft_dirty()}
+
+    # ---------------------------------------------------------- 发布前差异
+    @classmethod
+    def _field_changes(cls, before, after, path="", out=None):
+        """递归字段级 diff：dict 逐键、带 id 的 dict 数组按 id 对齐
+        （如 properties[qty].display_name），其余整体比较。"""
+        out = [] if out is None else out
+        if len(out) >= 100:
+            return out
+        if isinstance(before, dict) and isinstance(after, dict):
+            for key in sorted(set(before) | set(after)):
+                cls._field_changes(before.get(key), after.get(key),
+                                   f"{path}.{key}" if path else key, out)
+        elif (isinstance(before, list) and isinstance(after, list)
+              and all(isinstance(x, dict) and "id" in x
+                      for x in before + after)):
+            before_by_id = {x["id"]: x for x in before}
+            after_by_id = {x["id"]: x for x in after}
+            for item_id in sorted(set(before_by_id) | set(after_by_id),
+                                  key=str):
+                cls._field_changes(before_by_id.get(item_id),
+                                   after_by_id.get(item_id),
+                                   f"{path}[{item_id}]", out)
+        elif _canonical(before) != _canonical(after):
+            out.append({"path": path, "before": copy.deepcopy(before),
+                        "after": copy.deepcopy(after)})
+        return out
+
+    @classmethod
+    def _section_diff(cls, before_items, after_items):
+        before_by_id = {x["id"]: x for x in before_items or []}
+        after_by_id = {x["id"]: x for x in after_items or []}
+        added = [{"id": i, "display_name": after_by_id[i].get("display_name") or i}
+                 for i in sorted(set(after_by_id) - set(before_by_id))]
+        removed = [{"id": i,
+                    "display_name": before_by_id[i].get("display_name") or i}
+                   for i in sorted(set(before_by_id) - set(after_by_id))]
+        changed = []
+        for item_id in sorted(set(before_by_id) & set(after_by_id)):
+            changes = cls._field_changes(before_by_id[item_id],
+                                         after_by_id[item_id])
+            if changes:
+                changed.append({
+                    "id": item_id,
+                    "display_name": (after_by_id[item_id].get("display_name")
+                                     or before_by_id[item_id].get("display_name")
+                                     or item_id),
+                    "changes": changes})
+        return {"added": added, "removed": removed, "changed": changed}
+
+    def draft_diff(self):
+        """草稿 vs 已发布差异（发布前展示）：对象/链接/动作/规则四类
+        的新增、删除与字段级变更，发布弹窗据此让配置者确认再发布。"""
+        with self._lock:
+            sections = {
+                "object_types": self._section_diff(
+                    self.ontology.get("object_types"),
+                    self._draft_ontology.get("object_types")),
+                "link_types": self._section_diff(
+                    self.ontology.get("link_types"),
+                    self._draft_ontology.get("link_types")),
+                "action_types": self._section_diff(
+                    self.ontology.get("action_types"),
+                    self._draft_ontology.get("action_types")),
+                "rules": self._section_diff(self.rules, self._draft_rules),
+            }
+            meta = self._field_changes(
+                {k: self.ontology.get(k) for k in ("name", "version", "note")},
+                {k: self._draft_ontology.get(k)
+                 for k in ("name", "version", "note")})
+            summary = {
+                kind: sum(len(s[kind]) for s in sections.values())
+                for kind in ("added", "removed", "changed")}
+            summary["total"] = sum(summary.values()) + (1 if meta else 0)
+            return {"published_version_id": self.published_version_id,
+                    "draft_dirty": self.draft_dirty(), "summary": summary,
+                    "sections": sections, "meta_changes": meta}
 
     def _save_draft(self):
         self.db.save_draft(self._draft_ontology, self._draft_rules)
@@ -768,6 +996,29 @@ class Store:
             return self._write_audit(action_id, target_id,
                                      actor or "anonymous",
                                      "denied", {}, message=message)
+
+    def audit_csv(self, action=None, outcome=None):
+        """审计导出 CSV（用户面）：可按动作/结果筛选，与界面筛选同口径。
+        带 UTF-8 BOM，Excel 打开中文不乱码；changes 展开为
+        「字段: 旧值 -> 新值」便于直接看。"""
+        with self._lock:
+            rows = [a for a in self.audit
+                    if (not action or a["action"] == action)
+                    and (not outcome or a["outcome"] == outcome)]
+            buf = io.StringIO()
+            writer = csv.writer(buf)
+            writer.writerow(["seq", "at", "actor", "action", "target",
+                             "outcome", "changes", "rule_ref", "message"])
+            for a in rows:
+                changes = "；".join(
+                    f"{k}: {v.get('from')} -> {v.get('to')}"
+                    if isinstance(v, dict) else f"{k}: {v}"
+                    for k, v in (a.get("changes") or {}).items())
+                writer.writerow([a["seq"], a["at"], a["actor"], a["action"],
+                                 a["target"], a["outcome"], changes,
+                                 a.get("rule_ref") or "",
+                                 a.get("message") or ""])
+            return "\ufeff" + buf.getvalue()
 
     def _commit_action(self, action_id, target_type, target, actor, changes,
                        rule_ref, message, idempotency=None,

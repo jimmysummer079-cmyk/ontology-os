@@ -1,12 +1,27 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { api, ok, errText } from '../api.js';
+import { api, ok, errText, download } from '../api.js';
 import { Badge, Empty, ErrorBox } from './common.jsx';
 
-export default function Audit({ refreshKey, actionNames }) {
+export default function Audit({ refreshKey, actionNames, notify }) {
   const [audit, setAudit] = useState(null);
   const [error, setError] = useState(null);
   const [actionFilter, setActionFilter] = useState('');
   const [outcomeFilter, setOutcomeFilter] = useState('');
+  const [exporting, setExporting] = useState(false);
+
+  // 导出 CSV 与当前筛选同口径（动作/结果），后端 /api/audit.csv 生成。
+  const exportCsv = async () => {
+    const params = new URLSearchParams();
+    if (actionFilter) params.set('action', actionFilter);
+    if (outcomeFilter) params.set('outcome', outcomeFilter);
+    setExporting(true);
+    const res = await download(
+      `/api/audit.csv${params.toString() ? `?${params}` : ''}`,
+      'ontology-os-audit.csv');
+    setExporting(false);
+    if (res.ok) notify?.(`审计 CSV 已导出（${filtered.length} 条，当前筛选）`);
+    else notify?.(`导出失败：${res.error}`, 'err');
+  };
 
   const load = useCallback(async () => {
     const res = await api('/api/audit');
@@ -38,9 +53,13 @@ export default function Audit({ refreshKey, actionNames }) {
             <option value="">全部</option>
             <option value="applied">已执行 applied</option>
             <option value="rejected">被拒绝 rejected</option>
+            <option value="denied">鉴权拒绝 denied</option>
           </select>
         </label>
         <button className="btn small" onClick={load}>刷新</button>
+        <button className="btn small primary" onClick={exportCsv} disabled={exporting}>
+          {exporting ? '导出中…' : '导出 CSV'}
+        </button>
         <span className="hint">共 {filtered.length} / {audit?.length ?? 0} 条</span>
       </div>
       <ErrorBox error={error} onRetry={load} />
