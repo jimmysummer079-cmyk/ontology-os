@@ -7,7 +7,7 @@
 - token 按实体子集 scoped：工具级、对象/行级、列级三层过滤，默认拒绝。
 - 未授权/跨角色/越 scope 调用被拒绝并记审计（denied 与业务 rejected 分开）。
 
-零必填依赖：只用标准库 + 本仓 Store/rules/functions。
+零必填依赖：只用标准库 + 本仓 Store/rules/derived。
 """
 
 import copy
@@ -18,7 +18,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import date
 
-from . import functions, rules as rule_engine
+from . import derived as derived_props, rules as rule_engine
 
 READ_TOOLS = ("describe_ontology", "query_objects", "get_object",
               "list_rules", "try_rule", "call_function")
@@ -281,14 +281,16 @@ class McpGateway:
                 linked[key] = kept
         if linked:
             result["linked"] = linked
-        if type_id == "purchase_order" and "derived" in detail:
+        if "derived" in detail:
             # derived 与 call_function 同口径：列级受限时只给分值，不给明细
             if scope.get("properties", "*") == "*":
                 result["derived"] = detail["derived"]
             else:
                 d = detail["derived"]
-                result["derived"] = {"delay_risk_score": d.get("delay_risk_score"),
-                                     "kit_rate": d.get("kit_rate")}
+                result["derived"] = {
+                    item["id"]: d.get(item["id"])
+                    for item in derived_props.definitions_for(
+                        self.store.ontology, type_id)}
         return result
 
     def _visible_rules(self, token):
@@ -329,21 +331,27 @@ class McpGateway:
         return result
 
     def _call_function(self, token, args):
+        # function_id 即已发布派生属性声明 id（阶段 1 声明化）；
+        # 未声明的函数不开放，不接受任意表达式。
         function_id = args.get("function_id")
-        if function_id not in ("delay_risk_score", "kit_rate"):
+        object_type = args.get("object_type") or "purchase_order"
+        definition = next(
+            (d for d in derived_props.definitions_for(
+                self.store.ontology, object_type)
+             if d.get("id") == function_id), None)
+        if definition is None:
             raise GatewayRejected(f"函数不存在或未开放：{function_id}")
-        detail = self._get_object(token, {"object_type": "purchase_order",
+        detail = self._get_object(token, {"object_type": object_type,
                                           "id": args.get("id")})
         derived = detail.get("derived") or {}
         # breakdown 可能涉及无权属性：列级受限时省略，不能绕过列级权限
-        scope = token.object_types.get("purchase_order") or {}
+        scope = token.object_types.get(object_type) or {}
         breakdown_ok = scope.get("properties", "*") == "*"
-        if function_id == "delay_risk_score":
-            return {"function_id": function_id, "value": derived.get("delay_risk_score"),
-                    "breakdown": derived.get("risk_factors") if breakdown_ok else None,
-                    "target": detail["target"]}
-        return {"function_id": function_id, "value": derived.get("kit_rate"),
-                "breakdown": derived.get("kit_breakdown") if breakdown_ok else None,
+        breakdown_key = definition.get("breakdown_key")
+        return {"function_id": function_id,
+                "value": derived.get(function_id),
+                "breakdown": (derived.get(breakdown_key)
+                              if breakdown_ok and breakdown_key else None),
                 "target": detail["target"]}
 
     # ---------------------------------------------------------- 写工具：只产提议

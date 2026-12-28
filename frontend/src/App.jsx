@@ -6,9 +6,11 @@ import { Badge, ErrorBox, Field, Modal } from './components/common.jsx';
 import Graph from './components/Graph.jsx';
 import Rules from './components/Rules.jsx';
 import Actions from './components/Actions.jsx';
+import Derived from './components/Derived.jsx';
 import Workbench from './components/Workbench.jsx';
 import Cargo from './components/Cargo.jsx';
 import Ask from './components/Ask.jsx';
+import Equipment from './components/Equipment.jsx';
 import Objects from './components/Objects.jsx';
 import ObjectSets from './components/ObjectSets.jsx';
 import Audit from './components/Audit.jsx';
@@ -18,10 +20,12 @@ const TABS = [
   { id: 'graph', group: '配置面', label: '本体图谱' },
   { id: 'rules', group: '配置面', label: '规则三联体' },
   { id: 'actions', group: '配置面', label: '动作定义' },
+  { id: 'derived', group: '配置面', label: '派生属性' },
   { id: 'decision-tables', group: '配置面', label: '决策表' },
   { id: 'work', group: '用户面', label: '延期工作台' },
   { id: 'cargo', group: '用户面', label: '货在哪' },
   { id: 'ask', group: '用户面', label: '问数' },
+  { id: 'equipment', group: '用户面', label: '设备维护' },
   { id: 'objects', group: '用户面', label: '对象浏览器' },
   { id: 'object-sets', group: '用户面', label: '对象集' },
   { id: 'audit', group: '用户面', label: '审计日志' },
@@ -209,6 +213,10 @@ export default function App() {
               <Actions ontology={draft.ontology} rules={draft.rules}
                 mutate={mutate} notify={notify} />
             )}
+            {tab === 'derived' && (
+              <Derived ontology={draft.ontology}
+                mutate={mutate} notify={notify} />
+            )}
             {tab === 'decision-tables' && (
               <iframe title="决策表试跑" src="/static/decision-tables.html"
                 style={{ width: '100%', height: '70vh', border: 'none' }} />
@@ -222,6 +230,9 @@ export default function App() {
             )}
             {tab === 'ask' && (
               <Ask notify={notify} />
+            )}
+            {tab === 'equipment' && (
+              <Equipment refreshKey={userRefreshKey} notify={notify} />
             )}
             {tab === 'objects' && (
               <Objects ontology={published.ontology} refreshKey={userRefreshKey}
@@ -259,7 +270,8 @@ export default function App() {
 
 const DIFF_SECTIONS = [
   ['object_types', '对象类型'], ['link_types', '链接类型'],
-  ['action_types', '动作定义'], ['rules', '规则'],
+  ['action_types', '动作定义'], ['derived_properties', '派生属性'],
+  ['rules', '规则'],
 ];
 
 function fmtDiffValue(v) {

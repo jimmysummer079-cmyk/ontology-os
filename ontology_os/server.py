@@ -19,6 +19,7 @@ API 一览（前端与 tests 都走这组接口）：
   POST /api/rules/evaluate            {expression, contexts[]} 草稿表达式批量求值（样例同步）
   POST /api/ask                       {question} 智能问数：规则解析+带出处回答
   GET  /api/workbench                 延期订单队列（标记 + derived 派生函数）
+  GET  /api/equipment-maintenance     设备维护故障队列（样例②种子版）
   POST /api/actions/<id>              {target_id, params, actor} 执行动作
   GET  /api/object-sets               对象集定义列表（保存的定义，非命中快照）
   POST /api/object-sets               {object_set} 保存对象集（id 重复 422）
@@ -45,6 +46,9 @@ API 一览（前端与 tests 都走这组接口）：
   PUT  /api/draft/rules/<id>          {rule} 更新
   DELETE /api/draft/rules/<id>
   PUT  /api/draft/action-types/<id>   {action_type} 只改定义，执行逻辑仍内置
+  POST /api/draft/derived-properties  {derived_property} 新增派生属性声明
+  PUT  /api/draft/derived-properties/<id> {derived_property} 改声明/参数
+  DELETE /api/draft/derived-properties/<id> 删声明（发布后运行时不再求值）
   POST /api/definitions/publish       {note} 校验草稿后发布（失败 422 带清单）
   POST /api/definitions/rollback      {version_id} 指针切回历史版本
 """
@@ -235,6 +239,9 @@ class Handler(BaseHTTPRequestHandler):
                                    "engine": rule_engine.ENGINE})
             if path == "/api/workbench":
                 return self._json(STORE.workbench())
+            if path == "/api/equipment-maintenance":
+                return self._json(STORE.equipment_maintenance(
+                    (query.get("q") or [None])[0]))
             if path == "/api/cargo-tracking":
                 return self._json(STORE.cargo_tracking(
                     (query.get("q") or [None])[0]))
@@ -373,6 +380,9 @@ class Handler(BaseHTTPRequestHandler):
                     _unwrap(body, "link_type")))
             if path == "/api/draft/rules":
                 return self._json(STORE.add_draft_rule(_unwrap(body, "rule")))
+            if path == "/api/draft/derived-properties":
+                return self._json(STORE.add_draft_derived_property(
+                    _unwrap(body, "derived_property")))
             if path == "/api/definitions/publish":
                 return self._json(STORE.publish(body.get("note") or ""))
             if path == "/api/definitions/rollback":
@@ -401,6 +411,9 @@ class Handler(BaseHTTPRequestHandler):
                 if kind == "action-types":
                     return self._json(STORE.update_draft_action_type(
                         item_id, _unwrap(body, "action_type")))
+                if kind == "derived-properties":
+                    return self._json(STORE.update_draft_derived_property(
+                        item_id, _unwrap(body, "derived_property")))
             return self._json({"error": f"not found: {path}"}, 404)
 
         return self._dispatch(route, "PUT")
@@ -420,6 +433,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(STORE.delete_draft_link_type(item_id))
                 if kind == "rules":
                     return self._json(STORE.delete_draft_rule(item_id))
+                if kind == "derived-properties":
+                    return self._json(STORE.delete_draft_derived_property(
+                        item_id))
             return self._json({"error": f"not found: {path}"}, 404)
 
         return self._dispatch(route, "DELETE")

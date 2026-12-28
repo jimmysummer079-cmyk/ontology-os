@@ -29,7 +29,7 @@ import threading
 from datetime import date
 from pathlib import Path
 
-from . import ask as ask_engine, functions, object_sets, rules as rule_engine, traversal
+from . import ask as ask_engine, derived as derived_props, object_sets, rules as rule_engine, traversal
 from .db import Database, now_iso
 from .validation import validate_definitions, validate_link_type
 
@@ -137,6 +137,8 @@ class Store:
                 "object_types": copy.deepcopy(self.ontology["object_types"]),
                 "link_types": copy.deepcopy(self.ontology["link_types"]),
                 "action_types": copy.deepcopy(self.ontology["action_types"]),
+                "derived_properties": derived_props.definitions_for(
+                    self.ontology),
                 "tables": sorted(tables.values(), key=lambda x: x["id"]),
                 "table_joins": joins,
                 "rule_engine": rule_engine.ENGINE,
@@ -166,16 +168,46 @@ class Store:
     def _find(self, type_id, field, value):
         return [o for o in self.objects.get(type_id, []) if o.get(field) == value]
 
+    def _derived_inputs(self, definition, target):
+        """按声明 inputs 解析关联对象：match 等值匹配，one 取首个。"""
+        inputs = {}
+        for spec in definition.get("inputs") or []:
+            if not isinstance(spec, dict) or not spec.get("alias"):
+                continue
+            match = spec.get("match") or {}
+            rows = [o for o in self.objects.get(spec.get("object_type"), [])
+                    if all(o.get(input_field) == target.get(target_field)
+                           for target_field, input_field in match.items())]
+            inputs[spec["alias"]] = (rows[0] if rows else None) \
+                if spec.get("cardinality") == "one" else rows
+        return inputs
+
+    def _derived_for_object(self, type_id, obj):
+        """按已发布 derived_properties 声明运行时求值（阶段 1）。
+
+        返回 {派生属性id: 值, breakdown_key: 拆解}，与旧写死口径的
+        delay_risk_score/risk_factors/kit_rate/kit_breakdown 兼容。
+        声明非法（未注册 function_ref/参数越界）时该项报 error 明示，
+        不让整个工作台/详情崩掉；发布校验本应先拦下这类声明。
+        """
+        result = {}
+        for definition in derived_props.definitions_for(
+                self.ontology, type_id):
+            try:
+                value, breakdown = derived_props.evaluate(
+                    definition, obj, self._derived_inputs(definition, obj))
+            except ValueError as exc:
+                result[definition["id"]] = None
+                result[f"{definition['id']}_error"] = str(exc)
+                continue
+            result[definition["id"]] = value
+            breakdown_key = definition.get("breakdown_key")
+            if breakdown_key:
+                result[breakdown_key] = breakdown
+        return result
+
     def _derived_for_po(self, po):
-        """派生函数结果（functions.py）：风险分+拆解、齐套率+拆解。"""
-        supplier = self._find("supplier", "supplier_code", po.get("supplier_code"))
-        inventory = self._find("inventory", "material_code", po.get("material_code"))
-        receipts = self._find("receipt", "po_no", po.get("po_no"))
-        risk = functions.delay_risk_score(
-            po, supplier[0] if supplier else None, inventory, receipts)
-        kit = functions.kit_rate(po, inventory, receipts)
-        return {"delay_risk_score": risk["score"], "risk_factors": risk["factors"],
-                "kit_rate": kit["rate"], "kit_breakdown": kit["breakdown"]}
+        return self._derived_for_object("purchase_order", po)
 
     def _join_tables(self):
         """中间表数据：现有 allocations 对应 erp_demand_allocation。
@@ -217,8 +249,9 @@ class Store:
                     "inventory", "material_code", obj.get("material_code")))
             detail = {"object_type": type_id, "object": copy.deepcopy(obj),
                       "linked": linked}
-            if type_id == "purchase_order":
-                detail["derived"] = self._derived_for_po(obj)
+            derived = self._derived_for_object(type_id, obj)
+            if derived:
+                detail["derived"] = derived
             return detail
 
     def ask(self, question):
@@ -634,6 +667,72 @@ class Store:
             return {"shipments": shipments, "decision_queue": queue,
                     "published_version_id": self.published_version_id}
 
+    # -------------------------------------------------- 样例② 设备维护
+    _PRIORITY_RANK = {"urgent": 0, "high": 1, "normal": 2}
+
+    def equipment_maintenance(self, query=None):
+        """用户面「设备维护」聚合（样例②种子版）：故障队列按优先级/
+        要求完成日排序，每行带设备、所需备件与规则判定（备件是否
+        足量、可否派工/完工）；派工/完工走动作引擎回写审计，
+        备件不足由 submission_criteria 规则真查拒绝。"""
+        with self._lock:
+            equipment = {o["equipment_code"]: o
+                         for o in self.objects.get("equipment", [])}
+            spares = {o["spare_part_code"]: o
+                      for o in self.objects.get("spare_part", [])}
+            spare_rule = self.rule("spare_part_available_for_dispatch")
+            rows = []
+            for wo in self.objects.get("maintenance_work_order", []):
+                eq = equipment.get(wo.get("equipment_code"))
+                spare = spares.get(wo.get("spare_part_code"))
+                if query:
+                    haystack = " ".join(str(v) for v in (
+                        wo.get("work_order_no"), wo.get("equipment_code"),
+                        (eq or {}).get("name"), wo.get("fault_description"),
+                        wo.get("assignee")) if v)
+                    if query.lower() not in haystack.lower():
+                        continue
+                spare_ok = bool(spare) and bool(spare_rule) and bool(
+                    rule_engine.evaluate(
+                        spare_rule["expression"],
+                        {"spare_part": spare, "work_order": wo}))
+                rows.append({
+                    "work_order": copy.deepcopy(wo),
+                    "equipment": copy.deepcopy(eq),
+                    "spare_part": copy.deepcopy(spare),
+                    "spare_available": spare_ok,
+                    "dispatchable": spare_ok and wo.get("status") in
+                    ("reported", "assigned"),
+                    "completable": wo.get("status") in
+                    ("assigned", "in_progress"),
+                    "spare_rule": ({"id": spare_rule["id"],
+                                    "prose_zh": spare_rule.get("prose_zh")}
+                                   if spare_rule else None),
+                })
+            rows.sort(key=lambda r: (
+                self._PRIORITY_RANK.get(r["work_order"].get("priority"), 9),
+                r["work_order"].get("due_date") or "",
+                r["work_order"].get("work_order_no") or ""))
+            queue = [r for r in rows if r["work_order"].get("status") in
+                     ("reported", "assigned", "in_progress")]
+            return {
+                "queue": queue,
+                "work_orders": rows,
+                "summary": {
+                    "open": len(queue),
+                    "reported": sum(1 for r in queue
+                                    if r["work_order"]["status"] == "reported"),
+                    "blocked_by_spare": sum(
+                        1 for r in queue
+                        if r["work_order"]["status"] == "reported"
+                        and not r["spare_available"]),
+                    "completed": sum(
+                        1 for r in rows
+                        if r["work_order"].get("status") == "completed"),
+                },
+                "published_version_id": self.published_version_id,
+            }
+
     # ---------------------------------------------------------- 草稿/版本（配置面）
     def draft_dirty(self):
         return (_canonical(self._draft_ontology) != _canonical(self.ontology)
@@ -715,6 +814,9 @@ class Store:
                 "action_types": self._section_diff(
                     self.ontology.get("action_types"),
                     self._draft_ontology.get("action_types")),
+                "derived_properties": self._section_diff(
+                    derived_props.definitions_for(self.ontology),
+                    derived_props.definitions_for(self._draft_ontology)),
                 "rules": self._section_diff(self.rules, self._draft_rules),
             }
             meta = self._field_changes(
@@ -925,6 +1027,72 @@ class Store:
             actions[idx] = updated
             self._save_draft()
             return {"ok": True, "action_type": copy.deepcopy(updated),
+                    "draft_dirty": self.draft_dirty()}
+
+    @staticmethod
+    def _normalize_derived_property(item):
+        if not isinstance(item, dict) or not item.get("id"):
+            raise ValidationError("derived_property 必须包含 id")
+        if not item.get("object_type"):
+            raise ValidationError("derived_property 必须包含 object_type")
+        if not item.get("function_ref"):
+            raise ValidationError("derived_property 必须包含 function_ref")
+        item = copy.deepcopy(item)
+        item.setdefault("display_name", item["id"])
+        item.setdefault("description", "")
+        item.setdefault("type", "number")
+        item.setdefault("parameters", {})
+        item.setdefault("inputs", [])
+        item.setdefault("breakdown_key", f"{item['id']}_breakdown")
+        if not isinstance(item["parameters"], dict):
+            raise ValidationError("derived_property.parameters 必须是对象")
+        if not isinstance(item["inputs"], list):
+            raise ValidationError("derived_property.inputs 必须是数组")
+        return item
+
+    def _draft_derived_properties(self):
+        """草稿派生声明清单；旧草稿缺键时先落兼容默认再编辑，
+        避免改一条丢掉另一条。"""
+        if self._draft_ontology.get("derived_properties") is None:
+            self._draft_ontology["derived_properties"] = \
+                derived_props.definitions_for(self._draft_ontology)
+        return self._draft_ontology["derived_properties"]
+
+    def add_draft_derived_property(self, item):
+        with self._lock, self._draft_guard():
+            item = self._normalize_derived_property(item)
+            items = self._draft_derived_properties()
+            if any(d["id"] == item["id"] for d in items):
+                raise ValidationError(f"派生属性 id 重复：{item['id']}")
+            items.append(item)
+            self._save_draft()
+            return {"ok": True, "derived_property": copy.deepcopy(item),
+                    "draft_dirty": self.draft_dirty()}
+
+    def update_draft_derived_property(self, item_id, item):
+        with self._lock, self._draft_guard():
+            items = self._draft_derived_properties()
+            idx = next((i for i, d in enumerate(items)
+                        if d["id"] == item_id), None)
+            if idx is None:
+                raise NotFoundError(f"草稿中派生属性不存在：{item_id}")
+            merged = {**copy.deepcopy(items[idx]),
+                      **copy.deepcopy(item or {}), "id": item_id}
+            items[idx] = self._normalize_derived_property(merged)
+            self._save_draft()
+            return {"ok": True,
+                    "derived_property": copy.deepcopy(items[idx]),
+                    "draft_dirty": self.draft_dirty()}
+
+    def delete_draft_derived_property(self, item_id):
+        with self._lock, self._draft_guard():
+            items = self._draft_derived_properties()
+            if not any(d["id"] == item_id for d in items):
+                raise NotFoundError(f"草稿中派生属性不存在：{item_id}")
+            self._draft_ontology["derived_properties"] = [
+                d for d in items if d["id"] != item_id]
+            self._save_draft()
+            return {"ok": True, "deleted": item_id,
                     "draft_dirty": self.draft_dirty()}
 
     # ---------------------------------------------------------- 发布/回滚

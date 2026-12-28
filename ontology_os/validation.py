@@ -13,7 +13,7 @@
 
 import ast
 
-from . import rules as rule_engine
+from . import derived as derived_props, rules as rule_engine
 
 PROP_TYPES = {"string", "integer", "number", "boolean", "date",
               "datetime", "enum"}
@@ -376,6 +376,75 @@ def _validate_rules(rules, by_id, errors):
     return rule_ids
 
 
+def _validate_derived_properties(ontology, by_id, errors):
+    """派生属性声明校验：引用存在、function_ref 已注册、参数合法、
+    inputs 的匹配字段两端都是真实属性。缺键 = 旧定义兼容默认，不报错；
+    显式空数组 = 无派生属性。"""
+    declared = ontology.get("derived_properties")
+    if declared is None:
+        return
+    if not isinstance(declared, list):
+        errors.append("ontology.derived_properties 必须是数组")
+        return
+    _dup_ids(declared, "派生属性", errors)
+    for item in declared:
+        if not isinstance(item, dict) or not _is_str(item.get("id")):
+            continue
+        label = f"派生属性 {item['id']}"
+        if not _is_str(item.get("display_name")):
+            errors.append(f"{label} 缺 display_name")
+        target_type = item.get("object_type")
+        if target_type not in by_id:
+            errors.append(f"{label} 的 object_type 不存在：{target_type}")
+            continue
+        if item.get("type", "number") not in PROP_TYPES:
+            errors.append(f"{label} type 不合法：{item.get('type')}")
+        target_props = {q.get("id") for q in
+                        by_id[target_type].get("properties") or []
+                        if isinstance(q, dict)}
+        if item["id"] in target_props:
+            errors.append(f"{label} 与 {target_type} 的普通属性同名，"
+                          "派生属性 id 不能占用属性 id")
+        for err in derived_props.parameter_errors(
+                item.get("function_ref"), item.get("parameters")):
+            errors.append(f"{label} {err}")
+        inputs = item.get("inputs") or []
+        if not isinstance(inputs, list):
+            errors.append(f"{label} inputs 必须是数组")
+            continue
+        aliases = []
+        for spec in inputs:
+            if not isinstance(spec, dict) or not _is_str(spec.get("alias")):
+                errors.append(f"{label} inputs 每项须含 alias")
+                continue
+            aliases.append(spec["alias"])
+            ilabel = f"{label} 输入 {spec['alias']}"
+            if spec.get("cardinality", "many") not in ("one", "many"):
+                errors.append(f"{ilabel} cardinality 只能是 one/many："
+                              f"{spec.get('cardinality')}")
+            input_type = spec.get("object_type")
+            if input_type not in by_id:
+                errors.append(f"{ilabel} 的 object_type 不存在：{input_type}")
+                continue
+            input_props = {q.get("id") for q in
+                           by_id[input_type].get("properties") or []
+                           if isinstance(q, dict)}
+            match = spec.get("match")
+            if not isinstance(match, dict) or not match:
+                errors.append(f"{ilabel} match 须为非空对象"
+                              "（{目标字段: 关联字段}）")
+                continue
+            for target_field, input_field in match.items():
+                if target_field not in target_props:
+                    errors.append(f"{ilabel} match 目标字段不是 "
+                                  f"{target_type} 的属性：{target_field}")
+                if input_field not in input_props:
+                    errors.append(f"{ilabel} match 关联字段不是 "
+                                  f"{input_type} 的属性：{input_field}")
+        if len(aliases) != len(set(aliases)):
+            errors.append(f"{label} inputs alias 重复")
+
+
 def validate_definitions(ontology, rules):
     """发布前校验，返回错误清单（空 = 可发布）。"""
     errors = []
@@ -383,6 +452,7 @@ def validate_definitions(ontology, rules):
         return ["ontology 必须是对象"]
     by_id = _validate_object_types(ontology, errors)
     _validate_links(ontology, by_id, errors)
+    _validate_derived_properties(ontology, by_id, errors)
     rule_ids = _validate_rules(rules, by_id, errors)
     _validate_actions(ontology, by_id, rule_ids, errors)
     return errors

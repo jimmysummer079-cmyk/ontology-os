@@ -4,20 +4,29 @@ Palantir 式**语义 + 动能**双半本体的可运行实现：对象/属性/�
 规则三联体/动作/审计（动能），配置面与用户面是同一套定义驱动的两面。
 内置供应链样例「供应商交付延期处置」，克隆下来一条命令就能打开、点、改、发布、看结果。
 
-> 状态：**完整 MVP 集成版**（2026-12-28）。在 v0.2.0 基线上集成：REST 鉴权与
-> MCP 网关、定义驱动动作引擎、发布校验、事务一致性、通用链接遍历、AI 起草
-> （手动/mock 通道）、物化规划器最小版，**122 个测试全过**。项目名、协议为占位
+> 状态：**完整 MVP 集成版（演示构建）**（2026-12-28）。在 v0.2.0 基线上集成：
+> REST 鉴权与 MCP 网关、定义驱动动作引擎、发布校验、事务一致性、通用链接
+> 遍历、AI 起草（手动/mock 通道）、物化规划器最小版、对象集（后端 + 界面）、
+> 决策表最小版（试跑页）、样例④「货在哪」种子版、全局搜索、审计导出 CSV、
+> 发布前差异、智能问数最小版（规则解析、带口径与出处）、派生属性声明化
+> （定义声明、配置面可看可改）、样例②设备维护故障工单种子版，
+> **218 个测试全过**（2026-12-29 实测）。项目名、协议为占位
 > 默认（ontology-os / Apache-2.0），待项目所有者拍板。样例数据全部虚构。
-> 未含：企业连接器。对象集最小版见 docs/object-sets.md；智能问数最小版
-> （用户面「问数」页签，规则解析不依赖大模型，带口径与出处）已落地。
-> 架构设计见上级目录 `../architecture-design.md`（§13 样例交付、§14 路线图、§15 仓库结构）。
+> 未含：企业连接器。对象集见 `docs/object-sets.md`，决策表见
+> `docs/decision-tables.md`，货在哪走查见 `docs/cargo-tracking-walkthrough.md`，
+> 派生属性见 `docs/derived-properties.md`，设备维护走查见
+> `docs/equipment-maintenance-walkthrough.md`，路线图见 `ROADMAP.md`。
 
 ## 一条命令启动
 
 ```bash
+git clone https://github.com/jimmysummer079-cmyk/ontology-os.git
 cd ontology-os
 python3 -m ontology_os serve        # 或 make demo
 ```
+
+克隆时若报证书校验失败，先看下方「常见问题：克隆证书校验失败」，
+优先补 CA 链，不要关证书校验。
 
 浏览器打开 **http://127.0.0.1:8765/**（`--port` 可改端口）。零必填依赖：只需
 Python ≥ 3.10 标准库，前端构建产物已随仓库分发（`ontology_os/static/`），
@@ -37,7 +46,8 @@ python3 -m ontology_os serve
 ```
 
 没装则用内置受限安全求值器（白名单 AST，绝不 `eval` 任意代码）。样例规则只用
-两引擎共同子集，结果一致（基线 27 个测试双引擎各跑一遍均全过，2026-12-26 实测）。
+两引擎共同子集（基线版 27 个测试双引擎各跑一遍均全过，2026-12-26 实测；
+当前 218 个集成测试以内置求值器实测为准，zen 集成版待双引擎复测）。
 
 ## 鉴权（默认演示模式）
 
@@ -54,14 +64,17 @@ MCP 网关（只读工具 + 动作提议 + 审批，写不直改数据）见
 - **配置面**：本体图谱（React Flow 画布，节点拖拽、拖端口连线新建链接、双击新增
   对象类型、点节点编辑属性与表/字段映射、映射层开关叠加物理表与 join、规则/动作
   节点挂靠）、规则三联体编辑（语文原文 / 中文投影 / 表达式+字段绑定三栏对照、试跑、
-  表达式校验）、动作定义编辑。所有编辑只改**草稿**。
+  表达式校验）、动作定义编辑、决策表试跑页（first/collect 命中策略，见
+  `docs/decision-tables.md`）。所有编辑只改**草稿**。
 - **发布/回滚**：顶部「发布」把草稿校验（链接两端、规则表达式、id 唯一、动作引用）
   后快照为不可变版本、切换版本指针热生效，用户面立刻按新定义运行；「版本历史」
   可回滚到任一历史版本（数据 edits 与审计不回滚，靠补偿动作，符合架构 §4.3）。
 - **用户面**：延期工作台（KPI、风险队列、延期风险分/齐套率派生函数拆解、催交/
-  改期/升级处置，规则拒绝时展示语文原文与中文投影）、对象浏览器（类型切换、搜索、
-  详情含关联对象）、审计日志（筛选 + 导出 CSV）、顶栏全局搜索（跨对象类型分组命中、
-  点击跳详情）；发布弹窗先展示草稿 vs 已发布差异（新增/删除/字段级变更）再确认。
+  改期/升级处置，规则拒绝时展示语文原文与中文投影）、货在哪（箱单位置/ETA/
+  时间线/待决策队列）、对象浏览器（类型切换、搜索、详情含关联对象）、对象集
+  （保存/预览命中/批量预检与执行，逐条报结果）、审计日志（筛选 + 导出 CSV）、
+  顶栏全局搜索（跨对象类型分组命中、点击跳详情）；发布弹窗先展示草稿 vs
+  已发布差异（新增/删除/字段级变更）再确认。
 
 ## 走查：配置面 → 发布 → 用户面（约 5 分钟）
 
@@ -122,7 +135,9 @@ MCP 网关（只读工具 + 动作提议 + 审批，写不直改数据）见
 | `GET /api/rules` | 已发布规则三联体（含中文投影） |
 | `POST /api/rules/<id>/try` `{context}` | 规则试跑 |
 | `POST /api/rules/validate` `{expression}` | 表达式校验/诊断 |
+| `POST /api/rules/evaluate` `{expression, contexts}` | 草稿表达式批量求值（规则样例同步，config 权限） |
 | `GET /api/workbench` | 延期队列（标记 + 风险分/齐套率） |
+| `GET /api/cargo-tracking?q=` | 货在哪聚合：位置/ETA/时间线/待决策队列（样例④） |
 | `POST /api/actions/<id>` `{target_id, params, actor}` | 执行催交/改期/升级（拒绝 422 + 规则说明） |
 | `POST /api/traverse` `{type,id,depth,...}` | 通用链接遍历（按链接定义） |
 | `GET/POST /api/object-sets`、`GET/PUT/DELETE /api/object-sets/<id>` | 对象集定义保存/复用（dynamic 过滤 DSL / static 主键列表） |
@@ -145,22 +160,35 @@ MCP 网关（只读工具 + 动作提议 + 审批，写不直改数据）见
 
 ```
 ontology-os/
-  README.md / LICENSE (Apache-2.0) / Makefile / pyproject.toml
+  README.md / ROADMAP.md / CONTRIBUTING.md / LICENSE (Apache-2.0)
+  Makefile / pyproject.toml / Dockerfile
+  docs/             # 设计与走查：rest-auth、mcp-gateway、object-sets、
+                    # decision-tables、cargo-tracking-walkthrough、
+                    # generic-link-traversal、ai-drafting、
+                    # materialization-planner、p0-2-runtime-alignment、deploy
   ontology_os/
     __main__.py     # python3 -m ontology_os serve [--db 路径]
     server.py       # 标准库 HTTP 服务 + API 路由（托管前端构建产物）
     store.py        # 草稿/发布/回滚 + 动作引擎 + 审计（唯一写入口）
     db.py           # SQLite：元模型版本/对象/edits/审计
+    auth.py         # REST/MCP 统一 token 注册表与权限
     functions.py    # 派生函数：延期风险分、齐套率（带拆解）
     rules.py        # 规则表达式求值/校验/中文投影（zen 优先，内置受限求值器兜底）
-    static/         # React 前端构建产物（随仓库分发，克隆即跑）
+    validation.py   # 发布校验：结构/语义/规则自带样例门禁
+    traversal.py    # 通用链接遍历（方向/深度/环处理/截断标记）
+    object_sets.py  # 对象集定义与过滤 DSL 求值
+    decision_tables.py # 决策表最小版（first/collect、校验、试跑）
+    drafting.py     # AI 起草手动/mock 通道（draft-rule CLI）
+    materialization.py # 物化规划器最小版（推荐清单）
+    mcp_gateway.py  # MCP 出口最小版（只读工具 + 动作提议/审批）
+    static/         # React 前端构建产物 + 决策表试跑页（随仓库分发，克隆即跑）
   frontend/         # React + Vite + React Flow 源码（make build-frontend 重建）
   examples/supply-chain/
-    ontology.json   # 样例本体：5 对象 + 客户订单只读，属性/链接/表字段映射/join 键
-    rules.json      # 规则三联体 ×3（语文原文+表达式+字段绑定+自带真/假样例）
-    seed.json       # 种子数据（虚构，含延期/冻结/未延期实例）
+    ontology.json   # 样例本体：供应链对象 + 样例④货物对象，属性/链接/映射/join 键
+    rules.json      # 规则三联体（语文原文+表达式+字段绑定+自带真/假样例）
+    seed.json       # 种子数据（虚构，含延期/冻结/未延期与货物实例）
     walkthrough.md  # 逐步走查与预期结果
-  tests/            # unittest 122 个用例（零依赖）
+  tests/            # unittest 218 个用例（零依赖）
 ```
 
 定义文件用 JSON 而非 YAML：Python 标准库可直接解析、零依赖启动；字段命名与架构
@@ -174,28 +202,58 @@ make test        # 或 python3 -m unittest discover -s tests -v
 
 覆盖：基线三联体/动作/持久化/发布回滚/HTTP 全流程，外加 REST 鉴权与 MCP
 越权、定义驱动动作、发布校验（绑定/样例/edit_ops）、事务一致性（提交失败
-内存与库不分叉）、通用链接遍历、AI 起草、物化规划器。2026-12-28 集成实测：
-**122 tests OK**；服务冒烟（首页/health demo-loopback/对象/本体/遍历/催交
-动作/审计）通过。
+内存与库不分叉）、通用链接遍历、AI 起草、物化规划器、规则样例同步、
+链接连接键、改期防绕过/状态机/幂等、对象集与界面、决策表、货在哪、
+全局搜索/审计导出/发布差异、智能问数、派生属性声明化、设备维护样例。
+2026-12-29 实测：**218 tests OK**；服务冒烟（首页/health demo-loopback）通过。
 
 ## 与完整愿景的差距（诚实标注）
 
 | 能力 | MVP 现状 | 后续阶段 |
 |---|---|---|
-| 前端 | React + Vite + React Flow 图谱编辑（拖拽/连线/编辑/发布） | 决策表编辑器、问数界面 |
+| 前端 | React + Vite + React Flow 图谱编辑（拖拽/连线/编辑/发布）、对象集/货在哪/问数/设备维护页签、派生属性配置页签、决策表试跑页 | 决策表配置面编辑 |
 | 后端 | 标准库 http.server + SQLite 持久化、版本发布/回滚 | FastAPI/PG（接口不变时再换） |
-| 规则引擎 | zen-engine 可选嵌入；无 zen 时受限求值器 | ZEN 正式依赖 + 决策表 + 表达式→SQL 下推 |
-| 动作执行 | 按已发布定义执行：target_type 找目标、submission_criteria 逐条真查、edit_ops 声明式编辑（P0-2，见 docs/p0-2-runtime-alignment.md） | 函数运行时、批量处置前端 |
+| 规则引擎 | zen-engine 可选嵌入；无 zen 时受限求值器；决策表最小版（first/collect） | ZEN 正式依赖 + UNIQUE/PRIORITY + 表达式→SQL 下推 |
+| 动作执行 | 按已发布定义执行：target_type 找目标、submission_criteria 逐条真查、edit_ops 声明式编辑（P0-2，见 docs/p0-2-runtime-alignment.md）；对象集批量预检/执行界面已落地 | 函数运行时 |
 | 对象详情 | 通用链接遍历（方向/深度/环处理，`POST /api/traverse`，见 docs/generic-link-traversal.md） | 分页与列级过滤深化 |
 | AI 起草 | 手动/mock 通道最小版（`draft-rule` CLI，复用校验器与中文投影、provenance，见 docs/ai-drafting.md） | 真实 LLM 通道 + 审核队列 |
 | 物化规划器 | 最小版（对象粒度推荐、扇出规避、不可再聚合标记，见 docs/materialization-planner.md） | 增量水位刷新 + DuckDB/DWS 落地 |
 | 企业连接器 | **未做**（映射只声明、种子模拟；通知/webhook 只写审计） | 图库/DWS/ERP webhook 实测（第三阶段） |
 | 鉴权/MCP | REST token 鉴权（角色/权限分离、denied 审计）+ MCP 网关最小版（只读/提议/审批） | OIDC/SSO、行列级权限、标记 |
-| 治理/其他 | 单草稿+发布/回滚，无分支评审；决策表未做；对象集最小版已落地（docs/object-sets.md），工作台队列切换待前端 | 分支评审、问数、SDK、多租户 |
+| 治理/其他 | 单草稿+发布/回滚，无分支评审；决策表最小版（试跑页，未进草稿发布）；对象集后端+界面、智能问数最小版、派生属性声明化已落地 | 分支评审、决策表进草稿发布、SDK、多租户 |
 
 MVP 证明的是闭环本身：**同一套定义**驱动配置面图谱/三联体与用户面工作台/动作/
 审计，配置改完发布即生效，规则真的约束动作，状态重启不丢。接真实数据走连接器
 配置，不改业务代码（连接器本身待建）。
+
+## 常见问题：克隆证书校验失败
+
+克隆时报 `server certificate verification failed. CAfile: none CRLfile: none`
+（或 `SSL certificate problem: unable to get local issuer certificate`），
+通常是本机 git 没找到 CA 证书包，或代理环境用了自签 CA。**优先补 CA 链，
+不要关证书校验**（不要用 `http.sslVerify=false` 绕过，那会失去对仓库
+来源的校验）。
+
+先看环境里有没有现成的 CA 包路径：
+
+```bash
+echo "$SSL_CERT_FILE"          # 有值且文件存在时，直接指给 git：
+git -c http.sslCAInfo="$SSL_CERT_FILE" clone https://github.com/jimmysummer079-cmyk/ontology-os.git
+```
+
+`$SSL_CERT_FILE` 为空时，用系统 CA 包（路径按发行版选存在的那个）：
+
+```bash
+ls /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt
+GIT_SSL_CAINFO=/etc/ssl/certs/ca-certificates.crt git clone https://github.com/jimmysummer079-cmyk/ontology-os.git
+```
+
+沙箱/代理环境里 CA 包可能在环境自带路径（如
+`/run/hatch/egress-tls/ca-bundle.pem` 存在时填它）。走代理时再确认
+`https_proxy`/`HTTPS_PROXY` 已设置，且 `http.sslCAInfo` 指向的是
+代理签发证书对应的 CA 包；仍失败就把报错原文和
+`git config --get http.sslCAInfo`、`echo "$SSL_CERT_FILE"` 的结果一起报出来，
+不要改用跳过校验的克隆方式。
 
 ## License
 

@@ -86,11 +86,12 @@ export function addDays(iso, days) {
 
 // 归一化本体定义：草稿 ontology 可能不带 tables/table_joins，从 backing 推导补齐。
 export function normalizeOntology(raw) {
-  if (!raw) return { object_types: [], link_types: [], action_types: [], tables: [], table_joins: [] };
+  if (!raw) return { object_types: [], link_types: [], action_types: [], derived_properties: [], tables: [], table_joins: [] };
   const ont = clone(raw);
   ont.object_types = ont.object_types || [];
   ont.link_types = ont.link_types || [];
   ont.action_types = ont.action_types || [];
+  ont.derived_properties = ont.derived_properties || [];
   if (!ont.tables || !ont.table_joins) {
     const tables = new Map();
     const joins = [];
