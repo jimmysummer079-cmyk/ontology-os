@@ -9,6 +9,7 @@ import Actions from './components/Actions.jsx';
 import Derived from './components/Derived.jsx';
 import Workbench from './components/Workbench.jsx';
 import Cargo from './components/Cargo.jsx';
+import InventoryTransfer from './components/InventoryTransfer.jsx';
 import Ask from './components/Ask.jsx';
 import Equipment from './components/Equipment.jsx';
 import Objects from './components/Objects.jsx';
@@ -26,6 +27,7 @@ const TABS = [
   { id: 'csv-import', group: '配置面', label: '数据导入' },
   { id: 'work', group: '用户面', label: '延期工作台' },
   { id: 'cargo', group: '用户面', label: '货在哪' },
+  { id: 'inventory-transfer', group: '用户面', label: '库存调拨' },
   { id: 'ask', group: '用户面', label: '问数' },
   { id: 'equipment', group: '用户面', label: '设备维护' },
   { id: 'objects', group: '用户面', label: '对象浏览器' },
@@ -232,6 +234,9 @@ export default function App() {
             )}
             {tab === 'cargo' && (
               <Cargo refreshKey={userRefreshKey} notify={notify} />
+            )}
+            {tab === 'inventory-transfer' && (
+              <InventoryTransfer refreshKey={userRefreshKey} notify={notify} />
             )}
             {tab === 'ask' && (
               <Ask notify={notify} />

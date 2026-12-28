@@ -1,7 +1,8 @@
 """用户面三小件测试：全局搜索、审计导出 CSV、发布前差异。
 
 种子：PO-2026-001/004 用 MAT-001，客户订单 SO-9001 用 MAT-001，
-库存 INV-001 是 MAT-001，物料 MAT-001 主控芯片 X1。
+库存 INV-001/004/005 是 MAT-001 三仓，物料 MAT-001 主控芯片 X1，
+调拨单 TRF-2026-001 也是 MAT-001。
 """
 
 import csv
@@ -29,8 +30,9 @@ class TestGlobalSearch(unittest.TestCase):
         result = self.store.global_search("MAT-001")
         by_type = {g["object_type"]: g for g in result["groups"]}
         self.assertEqual(set(by_type), {"purchase_order", "material",
-                                        "inventory", "customer_order"})
-        self.assertEqual(result["total"], 5)
+                                        "inventory", "customer_order",
+                                        "transfer_order"})
+        self.assertEqual(result["total"], 8)  # 样例③：库存三仓+调拨单
         po_ids = [r["id"] for r in by_type["purchase_order"]["results"]]
         self.assertEqual(po_ids, ["PO-2026-001", "PO-2026-004"])
         hit = by_type["purchase_order"]["results"][0]
@@ -97,8 +99,8 @@ class TestDraftDiff(unittest.TestCase):
 
     def test_added_removed_changed_field_level(self):
         self.store.add_draft_object_type(
-            {"id": "warehouse", "display_name": "仓库",
-             "primary_key": "warehouse_code"})
+            {"id": "depot", "display_name": "场站",
+             "primary_key": "depot_code"})
         self.store.delete_draft_link_type("po_receipts")
         rule = dict(self.store._draft_rules[0])
         rule["expression"] = "order.reschedule_days <= 5"
@@ -115,7 +117,7 @@ class TestDraftDiff(unittest.TestCase):
         self.assertEqual(diff["summary"],
                          {"added": 1, "removed": 1, "changed": 2, "total": 4})
         self.assertEqual(diff["sections"]["object_types"]["added"][0]["id"],
-                         "warehouse")
+                         "depot")
         self.assertEqual(diff["sections"]["link_types"]["removed"][0]["id"],
                          "po_receipts")
         rule_change = diff["sections"]["rules"]["changed"][0]["changes"]
@@ -128,8 +130,8 @@ class TestDraftDiff(unittest.TestCase):
 
     def test_diff_clears_after_publish(self):
         self.store.add_draft_object_type(
-            {"id": "warehouse", "display_name": "仓库",
-             "primary_key": "warehouse_code"})
+            {"id": "depot", "display_name": "场站",
+             "primary_key": "depot_code"})
         self.assertEqual(self.store.draft_diff()["summary"]["total"], 1)
         self.store.publish("加仓库")
         self.assertEqual(self.store.draft_diff()["summary"]["total"], 0)

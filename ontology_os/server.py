@@ -20,6 +20,10 @@ API 一览（前端与 tests 都走这组接口）：
   POST /api/ask                       {question} 智能问数：规则解析+带出处回答
   GET  /api/workbench                 延期订单队列（标记 + derived 派生函数）
   GET  /api/equipment-maintenance     设备维护故障队列（样例②种子版）
+  GET  /api/cargo-tracking?q=         样例④货在哪聚合 + 待决策队列
+  GET  /api/inventory-balance?q=      样例③各仓库存/缺口/富余 + 调拨建议
+  POST /api/inventory-balance/transfers {material_code,from_warehouse,
+                                      to_warehouse,qty,reason} 建调拨草稿
   POST /api/actions/<id>              {target_id, params, actor} 执行动作
   GET  /api/object-sets               对象集定义列表（保存的定义，非命中快照）
   POST /api/object-sets               {object_set} 保存对象集（id 重复 422）
@@ -92,6 +96,8 @@ def required_permission(method, path):
         return "config"  # 草稿含未发布定义，读也要 config；viewer 只读已发布
     if path.startswith("/api/actions/"):
         return "action"
+    if path == "/api/inventory-balance/transfers":
+        return "action"  # 建调拨草稿是写操作，与执行动作同口径
     if path.startswith("/api/object-sets"):
         # 求值/预览只读走 read；批量处置是真写走 action；
         # 保存/更新/删除定义走 config（与草稿编辑同口径）。
@@ -249,6 +255,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/cargo-tracking":
                 return self._json(STORE.cargo_tracking(
                     (query.get("q") or [None])[0]))
+            if path == "/api/inventory-balance":
+                return self._json(STORE.inventory_balance(
+                    (query.get("q") or [None])[0]))
             if path == "/api/object-sets":
                 return self._json({"object_sets": STORE.list_object_sets()})
             if path.startswith("/api/object-sets/"):
@@ -349,6 +358,12 @@ class Handler(BaseHTTPRequestHandler):
                     }
                 return self._json(STORE.try_rule(
                     rule_id, body.get("context") or {}, draft_rule=draft_rule))
+            if path == "/api/inventory-balance/transfers":
+                return self._json(STORE.create_transfer_draft(
+                    body.get("material_code"), body.get("from_warehouse"),
+                    body.get("to_warehouse"), body.get("qty"),
+                    body.get("reason") or "", self.identity.subject,
+                    idempotency_key=body.get("idempotency_key")))
             if path.startswith("/api/actions/"):
                 action_id = unquote(path.split("/")[3])
                 # actor 以身份为准，请求体自报 actor 一律忽略（防伪造）

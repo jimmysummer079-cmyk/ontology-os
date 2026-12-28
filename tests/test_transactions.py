@@ -39,7 +39,7 @@ class TestTransactionConsistency(unittest.TestCase):
                                side_effect=RuntimeError("disk full")):
             with self.assertRaises(RuntimeError):
                 self.store.add_draft_object_type(
-                    {"id": "warehouse", "display_name": "仓库"})
+                    {"id": "depot", "display_name": "场站"})  # 样例③后 warehouse 已是种子对象
         after = [o["id"] for o in
                  self.store.draft_view()["ontology"]["object_types"]]
         self.assertEqual(before, after)

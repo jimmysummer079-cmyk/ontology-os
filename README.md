@@ -9,13 +9,14 @@ Palantir 式**语义 + 动能**双半本体的可运行实现：对象/属性/�
 > 遍历、AI 起草（手动/mock 通道）、物化规划器最小版、对象集（后端 + 界面）、
 > 决策表最小版（试跑页）、样例④「货在哪」种子版、全局搜索、审计导出 CSV、
 > 发布前差异、智能问数最小版（规则解析、带口径与出处）、派生属性声明化
-> （定义声明、配置面可看可改）、样例②设备维护故障工单种子版、CSV 数据导入（配置面映射预览/逐行校验/只导有效行），
-> **225 个测试全过**（2026-12-29 实测）。项目名、协议为占位
+> （定义声明、配置面可看可改）、样例②设备维护故障工单种子版、CSV 数据导入（配置面映射预览/逐行校验/只导有效行）、样例③库存调拨多仓平衡种子版（三仓库存缺口/富余、顺序分配建议、调拨草稿→规则门禁执行、同事务回写审计、幂等防双击），
+> **239 个测试全过**（2026-12-29 实测）。项目名、协议为占位
 > 默认（ontology-os / Apache-2.0），待项目所有者拍板。样例数据全部虚构。
 > 未含：企业连接器。对象集见 `docs/object-sets.md`，决策表见
 > `docs/decision-tables.md`，货在哪走查见 `docs/cargo-tracking-walkthrough.md`，
 > 派生属性见 `docs/derived-properties.md`，设备维护走查见
-> `docs/equipment-maintenance-walkthrough.md`，路线图见 `ROADMAP.md`。
+> `docs/equipment-maintenance-walkthrough.md`，库存调拨走查见
+> `docs/inventory-transfer-walkthrough.md`，路线图见 `ROADMAP.md`。
 
 ## 一条命令启动
 
@@ -47,7 +48,7 @@ python3 -m ontology_os serve
 
 没装则用内置受限安全求值器（白名单 AST，绝不 `eval` 任意代码）。样例规则只用
 两引擎共同子集（基线版 27 个测试双引擎各跑一遍均全过，2026-12-26 实测；
-当前 225 个集成测试以内置求值器实测为准，zen 集成版待双引擎复测）。
+当前 239 个集成测试以内置求值器实测为准，zen 集成版待双引擎复测）。
 
 ## 鉴权（默认演示模式）
 
@@ -137,7 +138,9 @@ MCP 网关（只读工具 + 动作提议 + 审批，写不直改数据）见
 | `POST /api/rules/validate` `{expression}` | 表达式校验/诊断 |
 | `POST /api/rules/evaluate` `{expression, contexts}` | 草稿表达式批量求值（规则样例同步，config 权限） |
 | `GET /api/workbench` | 延期队列（标记 + 风险分/齐套率） |
-| `GET /api/cargo-tracking?q=` | 货在哪聚合：位置/ETA/时间线/待决策队列（样例④） |
+| `GET /api/cargo-tracking?q=` | 样例④货在哪聚合 + 待决策队列 |
+| `GET /api/inventory-balance?q=` | 样例③各仓库存/缺口/富余 + 调拨建议（见 docs/inventory-transfer-walkthrough.md） |
+| `POST /api/inventory-balance/transfers` | 建调拨草稿（执行走 `POST /api/actions/execute_transfer` 规则门禁） |
 | `POST /api/actions/<id>` `{target_id, params, actor}` | 执行催交/改期/升级（拒绝 422 + 规则说明） |
 | `POST /api/traverse` `{type,id,depth,...}` | 通用链接遍历（按链接定义） |
 | `GET/POST /api/object-sets`、`GET/PUT/DELETE /api/object-sets/<id>` | 对象集定义保存/复用（dynamic 过滤 DSL / static 主键列表） |
@@ -188,7 +191,7 @@ ontology-os/
     rules.json      # 规则三联体（语文原文+表达式+字段绑定+自带真/假样例）
     seed.json       # 种子数据（虚构，含延期/冻结/未延期与货物实例）
     walkthrough.md  # 逐步走查与预期结果
-  tests/            # unittest 225 个用例（零依赖）
+  tests/            # unittest 239 个用例（零依赖）
 ```
 
 定义文件用 JSON 而非 YAML：Python 标准库可直接解析、零依赖启动；字段命名与架构
@@ -205,7 +208,7 @@ make test        # 或 python3 -m unittest discover -s tests -v
 内存与库不分叉）、通用链接遍历、AI 起草、物化规划器、规则样例同步、
 链接连接键、改期防绕过/状态机/幂等、对象集与界面、决策表、货在哪、
 全局搜索/审计导出/发布差异、智能问数、派生属性声明化、设备维护样例。
-2026-12-29 实测：**225 tests OK**；服务冒烟（首页/health demo-loopback）通过。
+2026-12-29 实测：**239 tests OK**；服务冒烟（首页/health demo-loopback）通过。
 
 ## 与完整愿景的差距（诚实标注）
 

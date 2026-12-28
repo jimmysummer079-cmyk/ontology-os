@@ -178,6 +178,19 @@ class Store:
             rows = [o for o in self.objects.get(spec.get("object_type"), [])
                     if all(o.get(input_field) == target.get(target_field)
                            for target_field, input_field in match.items())]
+            if (spec.get("object_type") == "inventory"
+                    and "po_no" in target):
+                # 样例③多仓后收窄（声明驱动路径）：采购单派生只算
+                # receiving_warehouse 收货/主仓那条库存，不跨仓汇总、
+                # 不靠种子顺序，保 PO-001 齐套率 0.24/风险分基线。
+                # 未声明收货仓（老数据）回退 inventory_id 最小的主
+                # 记录；已声明但该仓无记录则尊重声明（空），不回退。
+                if target.get("receiving_warehouse"):
+                    rows = [o for o in rows if o.get("warehouse")
+                            == target["receiving_warehouse"]]
+                elif rows:
+                    rows = sorted(rows, key=lambda o: o.get(
+                        "inventory_id") or "")[:1]
             inputs[spec["alias"]] = (rows[0] if rows else None) \
                 if spec.get("cardinality") == "one" else rows
         return inputs
@@ -429,11 +442,8 @@ class Store:
                        "reason": "", "rule_id": None}
                 try:
                     params_ctx = self._validate_params(action, params)
-                    if params.get("new_date") and target.get("promise_date"):
-                        params_ctx["reschedule_days"] = (
-                            date.fromisoformat(str(params["new_date"]))
-                            - date.fromisoformat(str(target["promise_date"]))
-                        ).days
+                    self._derive_params_ctx(action, target, params,
+                                            params_ctx)
                     self._check_submission_criteria(action, target, params_ctx)
                 except ActionRejected as exc:
                     row.update({"eligible": False, "reason": str(exc),
@@ -831,6 +841,203 @@ class Store:
                     "imported": imported, "updated": updated,
                     "errors": errors, "summary": preview["summary"],
                     "audit_seq": seq, "message": message}
+    # ---------------------------------------------- 样例③ 库存调拨多仓平衡
+    def inventory_balance(self, query=None):
+        """用户面「库存调拨」聚合（样例③种子版）：各物料在各仓的
+        可用/安全库存/缺口/富余 + 调拨建议（缺口仓 <- 富余仓，
+        建议量 = min(缺口, 富余)，不把调出仓调到安全库存以下）。
+        每物料每仓至多一条库存记录，汇总不重复计数。"""
+        with self._lock:
+            warehouses = {o["warehouse_code"]: o
+                          for o in self.objects.get("warehouse", [])}
+            materials = {o["material_code"]: o
+                         for o in self.objects.get("material", [])}
+            shortage_rule = self.rule("inventory_below_safety")
+            by_material = {}
+            for inv in self.objects.get("inventory", []):
+                available = inv.get("available_qty") or 0
+                safety = inv.get("safety_stock") or 0
+                row = {
+                    "inventory_id": inv.get("inventory_id"),
+                    "material_code": inv.get("material_code"),
+                    "warehouse": inv.get("warehouse"),
+                    "warehouse_name": (warehouses.get(
+                        inv.get("warehouse")) or {}).get("name"),
+                    "available_qty": available,
+                    "safety_stock": safety,
+                    "gap": max(safety - available, 0),
+                    "surplus": max(available - safety, 0),
+                    "shortage": bool(shortage_rule) and bool(
+                        rule_engine.evaluate(
+                            shortage_rule["expression"],
+                            {"inventory": inv})),
+                }
+                by_material.setdefault(inv.get("material_code"),
+                                       []).append(row)
+            material_rows, suggestions = [], []
+            for code in sorted(by_material):
+                material = materials.get(code) or {"material_code": code}
+                if query and query.lower() not in code.lower() and \
+                        query.lower() not in str(
+                            material.get("name", "")).lower():
+                    continue
+                rows = sorted(by_material[code],
+                              key=lambda r: r["warehouse"] or "")
+                material_rows.append({
+                    "material": copy.deepcopy(material),
+                    "rows": rows,
+                    "total_available": sum(r["available_qty"] for r in rows),
+                    "total_safety_stock": sum(r["safety_stock"]
+                                              for r in rows),
+                    "total_gap": sum(r["gap"] for r in rows),
+                    "total_surplus": sum(r["surplus"] for r in rows),
+                })
+                # 顺序分配：同一份富余不能重复建议给多个缺口仓，
+                # 分配过的富余与已覆盖的缺口都扣减后再生成下一条。
+                remaining_surplus = {r["warehouse"]: r["surplus"]
+                                     for r in rows if r["surplus"] > 0}
+                for dest in sorted((r for r in rows if r["gap"] > 0),
+                                   key=lambda r: -r["gap"]):
+                    remaining_gap = dest["gap"]
+                    for src in sorted(
+                            (r for r in rows
+                             if remaining_surplus.get(r["warehouse"], 0) > 0),
+                            key=lambda r: -remaining_surplus[r["warehouse"]]):
+                        if remaining_gap <= 0:
+                            break
+                        qty = min(remaining_gap,
+                                  remaining_surplus[src["warehouse"]])
+                        if qty <= 0:
+                            continue
+                        suggestions.append({
+                            "material_code": code,
+                            "from_warehouse": src["warehouse"],
+                            "to_warehouse": dest["warehouse"],
+                            "suggested_qty": qty,
+                            "dest_gap": dest["gap"],
+                            "source_surplus": src["surplus"],
+                            "source_available": src["available_qty"],
+                        })
+                        remaining_gap -= qty
+                        remaining_surplus[src["warehouse"]] -= qty
+            return {
+                "materials": material_rows,
+                "suggestions": suggestions,
+                "warehouses": copy.deepcopy(
+                    self.objects.get("warehouse", [])),
+                "transfers": copy.deepcopy(
+                    self.objects.get("transfer_order", [])),
+                "published_version_id": self.published_version_id,
+            }
+
+    def _inventory_record(self, material_code, warehouse):
+        """按物料+仓库找唯一库存记录；缺记录/重复都明确报错，
+        不静默新建、不任选一条。"""
+        found = [o for o in self.objects.get("inventory", [])
+                 if o.get("material_code") == material_code
+                 and o.get("warehouse") == warehouse]
+        if not found:
+            raise ActionRejected(
+                f"库存记录不存在：物料 {material_code} 在仓库 {warehouse} "
+                "没有库存记录，拒绝调拨（不静默新建）")
+        if len(found) > 1:
+            raise ActionRejected(
+                f"库存记录重复：物料 {material_code} 在仓库 {warehouse} "
+                f"有 {len(found)} 条记录，口径不唯一，拒绝调拨")
+        return found[0]
+
+    @staticmethod
+    def _check_transfer_qty(qty):
+        if isinstance(qty, bool) or not isinstance(qty, int) or qty <= 0:
+            raise ActionRejected(
+                f"调拨数量必须是正整数：{qty!r}")
+
+    def create_transfer_draft(self, material_code, from_warehouse,
+                              to_warehouse, qty, reason="",
+                              actor="demo-user", idempotency_key=None):
+        """发起调拨：只建 draft 调拨单（不动库存），执行走动作引擎
+        execute_transfer 规则门禁。建单前校验仓库/库存记录真实存在。"""
+        with self._lock:
+            self._check_transfer_qty(qty)
+            if idempotency_key is not None:
+                if not isinstance(idempotency_key, str) \
+                        or not idempotency_key.strip():
+                    raise ActionRejected("idempotency_key 须为非空字符串。")
+                for old in self.objects.get("transfer_order", []):
+                    if old.get("idempotency_key") == idempotency_key:
+                        if (old.get("material_code") == material_code
+                                and old.get("from_warehouse")
+                                == from_warehouse
+                                and old.get("to_warehouse") == to_warehouse
+                                and old.get("qty") == qty):
+                            return {"ok": True,
+                                    "object": copy.deepcopy(old),
+                                    "idempotent_replay": True,
+                                    "message": f"{old['transfer_no']} "
+                                               "已存在（幂等重放）"}
+                        raise ActionRejected(
+                            f"幂等键冲突：{idempotency_key} 已用于不同的"
+                            "调拨参数，拒绝建单（请换新键）")
+            if from_warehouse == to_warehouse:
+                raise ActionRejected("调出仓与调入仓不能是同一个仓库")
+            for code in (from_warehouse, to_warehouse):
+                wh = self.get_object("warehouse", code)
+                if wh is None:
+                    raise ActionRejected(f"仓库不存在：{code}")
+                if wh.get("status") != "active":
+                    raise ActionRejected(f"仓库未启用：{code}")
+            self._inventory_record(material_code, from_warehouse)
+            self._inventory_record(material_code, to_warehouse)
+            existing = {o.get("transfer_no")
+                        for o in self.objects.get("transfer_order", [])}
+            n = len(existing) + 1
+            while f"TRF-2026-{n:03d}" in existing:
+                n += 1
+            order = {
+                "transfer_no": f"TRF-2026-{n:03d}",
+                "material_code": material_code,
+                "from_warehouse": from_warehouse,
+                "to_warehouse": to_warehouse,
+                "qty": qty, "status": "draft",
+                "reason": reason or "",
+                "source_available": None, "dest_gap": None,
+                "idempotency_key": idempotency_key,
+            }
+            changes = {"status": {"from": None, "to": "draft"},
+                       "qty": {"from": None, "to": qty}}
+            message = (f"{order['transfer_no']} 已创建调拨草稿："
+                       f"{material_code} {from_warehouse} -> "
+                       f"{to_warehouse} x{qty}")
+            at = now_iso()
+            with self.db.conn:  # 对象 + 审计同事务
+                self.db.upsert_object("transfer_order",
+                                      order["transfer_no"], order)
+                seq = self.db.insert_audit(
+                    at, actor, "create_transfer_draft",
+                    order["transfer_no"], "applied", changes, None, message)
+            self.objects.setdefault("transfer_order", []).append(order)
+            audit = {"seq": seq, "at": at, "actor": actor,
+                     "action": "create_transfer_draft",
+                     "target": order["transfer_no"], "outcome": "applied",
+                     "changes": changes, "rule_ref": None,
+                     "message": message}
+            self.audit.append(audit)
+            return {"ok": True, "object": copy.deepcopy(order),
+                    "audit": audit, "message": message}
+
+    def _transfer_execution_context(self, target):
+        """execute_transfer 规则上下文：source_available / dest_gap
+        由服务端按当前库存现算注入，绝不接受前端传值。"""
+        self._check_transfer_qty(target.get("qty"))
+        source = self._inventory_record(target.get("material_code"),
+                                        target.get("from_warehouse"))
+        dest = self._inventory_record(target.get("material_code"),
+                                      target.get("to_warehouse"))
+        ctx = dict(target)
+        ctx["source_available"] = source.get("available_qty") or 0
+        ctx["dest_gap"] = max((dest.get("safety_stock") or 0)
+                              - (dest.get("available_qty") or 0), 0)
+        return ctx, source, dest
 
     # ---------------------------------------------------------- 草稿/版本（配置面）
     def draft_dirty(self):
@@ -1324,13 +1531,24 @@ class Store:
 
     def _commit_action(self, action_id, target_type, target, actor, changes,
                        rule_ref, message, idempotency=None,
-                       result_template=None):
-        """成功动作三件套同事务落库：对象变更 + edits + audit。"""
+                       result_template=None, extra_objects=None):
+        """成功动作三件套同事务落库：对象变更 + edits + audit。
+        extra_objects=[(type, obj, changes)] 为同事务联动对象
+        （如调拨的调出/调入仓库存）：任一失败全部回滚，审计 changes
+        合并三者前后变化。"""
         at = now_iso()
         pk_field = self.object_type(target_type)["primary_key"]
         target_id = target[pk_field]
+        extra_objects = extra_objects or []
+        merged = dict(changes)
+        for _etype, _eobj, echanges in extra_objects:
+            merged.update(echanges)
+        changes = merged
         with self.db.conn:
             self.db.upsert_object(target_type, target_id, target)
+            for etype, eobj, _echanges in extra_objects:
+                epk = self.object_type(etype)["primary_key"]
+                self.db.upsert_object(etype, eobj[epk], eobj)
             edit_id = self.db.insert_edit(at, action_id, target_id, actor,
                                           changes, rule_ref)
             seq = self.db.insert_audit(at, actor, action_id, target_id,
@@ -1355,6 +1573,15 @@ class Store:
             if str(old.get(pk_field)) == str(target_id):
                 objs[i] = target
                 break
+        for etype, eobj, _echanges in extra_objects:
+            epk = self.object_type(etype)["primary_key"]
+            eobjs = self.objects.setdefault(etype, [])
+            for i, old in enumerate(eobjs):
+                if str(old.get(epk)) == str(eobj[epk]):
+                    eobjs[i] = eobj
+                    break
+            else:
+                eobjs.append(eobj)
         self.edits.append({"id": edit_id, "at": at, "action": action_id,
                            "target": target_id, "actor": actor,
                            "changes": changes, "rule_ref": rule_ref})
@@ -1485,6 +1712,9 @@ class Store:
         context = {"target": target_ctx,
                    action["target_type"]: target_ctx,
                    "params": params_ctx}
+        if "_transfer" in params_ctx:
+            # 样例③：transfer.* 含服务端现算的 source_available/dest_gap
+            context["transfer"] = dict(params_ctx["_transfer"])
         for binding in (rule or {}).get("bindings", []):
             alias = binding.get("alias", "")
             root = alias.split(".")[0] if alias else ""
@@ -1498,6 +1728,24 @@ class Store:
                 if linked is not None:
                     context[root] = dict(linked)
         return context
+
+    def _derive_params_ctx(self, action, target, params, params_ctx):
+        """动作参数推导（服务端现算，覆盖前端同名字段）：
+        改期 reschedule_days；调拨 source_available/dest_gap。"""
+        if params.get("new_date") and target.get("promise_date"):
+            try:
+                params_ctx["reschedule_days"] = (
+                    date.fromisoformat(str(params["new_date"]))
+                    - date.fromisoformat(str(target["promise_date"]))
+                ).days
+            except ValueError:
+                pass  # 日期格式已在参数校验拦截；目标日期异常则不推导
+        if action["id"] == "execute_transfer":
+            ctx, _src, _dst = self._transfer_execution_context(target)
+            params_ctx["_transfer"] = ctx
+            params_ctx["source_available"] = ctx["source_available"]
+            params_ctx["dest_gap"] = ctx["dest_gap"]
+        return params_ctx
 
     def _check_submission_criteria(self, action, target, params_ctx):
         """逐条真查 submission_criteria：全部为真才放行。
@@ -1687,6 +1935,8 @@ class Store:
             params = params or {}
             idem_key = params.get("idempotency_key")
             idem = None
+            extra_objects = []
+            transfer_summary = None
             try:
                 if idem_key is not None:
                     if not isinstance(idem_key, str) or not idem_key.strip():
@@ -1726,15 +1976,9 @@ class Store:
                 # 在副本上计算，事务提交成功后才换入内存（P0-4）
                 target = copy.deepcopy(found)
                 params_ctx = self._validate_params(action, params)
-                # 推导 reschedule_days：new_date 参数 - 目标 promise_date
-                if params.get("new_date") and target.get("promise_date"):
-                    try:
-                        params_ctx["reschedule_days"] = (
-                            date.fromisoformat(str(params["new_date"]))
-                            - date.fromisoformat(str(target["promise_date"]))
-                        ).days
-                    except ValueError:
-                        pass  # 日期格式已在参数校验拦截；目标日期异常则不推导
+                # 服务端推导（reschedule_days / 调拨现算快照），
+                # 覆盖前端同名字段，防伪造 source_available/dest_gap
+                self._derive_params_ctx(action, target, params, params_ctx)
                 criteria = self._check_submission_criteria(
                     action, target, params_ctx)
                 approval_note = self._check_cumulative_limit(
@@ -1742,6 +1986,49 @@ class Store:
                 changes = self._apply_edit_ops(action, target, params_ctx)
                 self._check_state_machine(type_def, target_type, found,
                                           target)
+                if action_id == "execute_transfer":
+                    # 落库前在同一把锁内按当前库存再校验一遍：
+                    # 现算值与规则校验时不一致说明库存已变，拒绝重来
+                    ctx, source, dest = \
+                        self._transfer_execution_context(found)
+                    if (ctx["source_available"]
+                            != params_ctx["source_available"]
+                            or ctx["dest_gap"] != params_ctx["dest_gap"]):
+                        raise ActionRejected(
+                            "调拨校验后库存已变化，请刷新后重新执行")
+                    qty = found["qty"]
+                    new_source = {**source,
+                                  "available_qty":
+                                  source["available_qty"] - qty}
+                    new_dest = {**dest,
+                                "available_qty":
+                                dest["available_qty"] + qty}
+                    extra_objects = [
+                        ("inventory", new_source,
+                         {f"source_inventory[{source['inventory_id']}]"
+                          ".available_qty":
+                          {"from": source["available_qty"],
+                           "to": new_source["available_qty"]}}),
+                        ("inventory", new_dest,
+                         {f"dest_inventory[{dest['inventory_id']}]"
+                          ".available_qty":
+                          {"from": dest["available_qty"],
+                           "to": new_dest["available_qty"]}}),
+                    ]
+                    transfer_summary = {
+                        "transfer_no": found["transfer_no"],
+                        "material_code": found["material_code"],
+                        "from_warehouse": found["from_warehouse"],
+                        "to_warehouse": found["to_warehouse"],
+                        "qty": qty,
+                        "source_available_before":
+                        source["available_qty"],
+                        "source_available_after":
+                        new_source["available_qty"],
+                        "dest_available_before": dest["available_qty"],
+                        "dest_available_after": new_dest["available_qty"],
+                        "dest_gap_before": ctx["dest_gap"],
+                    }
             except ActionRejected as exc:
                 self._write_audit(action_id, target_id, actor, "rejected", {},
                                   rule_ref=exc.detail.get("rule_id"),
@@ -1775,8 +2062,20 @@ class Store:
                 result["escalation_required_by_rule"] = required
                 if rule_ref is None and rule is not None:
                     rule_ref = rule["id"]
+            if transfer_summary:
+                result["transfer"] = transfer_summary
             display = action.get("display_name", action_id)
             message = f"{target_id} 已执行{display}"
+            if transfer_summary:
+                message += (
+                    f"：{transfer_summary['material_code']} "
+                    f"{transfer_summary['from_warehouse']}"
+                    f"({transfer_summary['source_available_before']}"
+                    f"->{transfer_summary['source_available_after']})"
+                    f" -> {transfer_summary['to_warehouse']}"
+                    f"({transfer_summary['dest_available_before']}"
+                    f"->{transfer_summary['dest_available_after']})"
+                    f" x{transfer_summary['qty']}")
             if criteria:
                 message += "（提交条件 " + "、".join(
                     c["rule_id"] for c in criteria) + " 通过）"
@@ -1786,7 +2085,8 @@ class Store:
                 audit = self._commit_action(
                     action_id, target_type, target, actor, changes,
                     rule_ref, message, idempotency=idem,
-                    result_template=dict(result))
+                    result_template=dict(result),
+                    extra_objects=extra_objects)
             except Exception as exc:
                 # 提交失败：事务已回滚、内存未换入（P0-4）；包装成可读拒绝
                 wrapped = ActionRejected(f"动作执行失败：{exc}")

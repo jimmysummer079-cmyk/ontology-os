@@ -135,30 +135,30 @@ class TestDraftPublishRollback(unittest.TestCase):
 
     def test_new_object_type_and_link_appear_in_graph_after_publish(self):
         self.store.add_draft_object_type({
-            "id": "warehouse", "display_name": "仓库", "primary_key": "warehouse_code",
-            "properties": [{"id": "warehouse_code", "display_name": "仓库编码",
+            "id": "depot", "display_name": "场站", "primary_key": "depot_code",
+            "properties": [{"id": "depot_code", "display_name": "场站编码",
                             "type": "string",
-                            "source": {"table": "wms_warehouse",
-                                       "column": "warehouse_code"}}],
-            "backing": {"tables": ["wms_warehouse"], "joins": []}})
+                            "source": {"table": "wms_depot",
+                                       "column": "depot_code"}}],
+            "backing": {"tables": ["wms_depot"], "joins": []}})
         self.store.add_draft_link_type({
-            "id": "inventory_warehouse", "cardinality": "many_to_one",
-            "from": {"type": "inventory", "api": "warehouse", "display": "仓库"},
-            "to": {"type": "warehouse", "api": "inventory", "display": "库存"},
+            "id": "inventory_depot", "cardinality": "many_to_one",
+            "from": {"type": "inventory", "api": "depot", "display": "场站"},
+            "to": {"type": "depot", "api": "inventory", "display": "库存"},
             # 两侧无对方主键同名属性，显式声明连接键（发布校验要求）
             "backing": {"kind": "foreign_key",
                         "from_property": "warehouse",
-                        "to_property": "warehouse_code"}})
+                        "to_property": "depot_code"}})
         # 发布前运行时图谱没有新类型
-        self.assertNotIn("warehouse",
+        self.assertNotIn("depot",
                          {o["id"] for o in self.store.graph()["object_types"]})
-        self.store.publish(note="新增仓库对象")
+        self.store.publish(note="新增场站对象")
         graph = self.store.graph()
-        self.assertIn("warehouse", {o["id"] for o in graph["object_types"]})
-        self.assertIn("inventory_warehouse",
+        self.assertIn("depot", {o["id"] for o in graph["object_types"]})
+        self.assertIn("inventory_depot",
                       {l["id"] for l in graph["link_types"]})
-        self.assertIn("wms_warehouse", {t["id"] for t in graph["tables"]})
-        self.assertEqual(self.store.list_objects("warehouse"), [])
+        self.assertIn("wms_depot", {t["id"] for t in graph["tables"]})
+        self.assertEqual(self.store.list_objects("depot"), [])
 
     def test_draft_crud_errors(self):
         with self.assertRaises(ValidationError):  # id 重复
@@ -215,7 +215,8 @@ class TestSearchAndDerived(unittest.TestCase):
         detail = self.store.object_detail("purchase_order", "PO-2026-001")
         self.assertEqual(detail["derived"]["delay_risk_score"],
                          derived["delay_risk_score"])
-        # PO-001: 可用 40 + 已到 200 / 订购 1000 = 0.24
+        # PO-001 齐套率按原库存记录口径（INV-001 深圳仓可用 40
+        # + 已到 200 / 订购 1000 = 0.24），不跨三仓汇总（样例③）
         self.assertEqual(derived["kit_rate"], 0.24)
 
 
@@ -307,11 +308,11 @@ class TestHttpApi(unittest.TestCase):
 
         # 草稿新增对象类型 -> 重复 422 -> 发布 -> 图谱出现 -> 回滚消失
         status, _ = self.call("POST", "/api/draft/object-types", {"object_type": {
-            "id": "warehouse", "display_name": "仓库",
-            "primary_key": "warehouse_code"}})
+            "id": "depot", "display_name": "场站",
+            "primary_key": "depot_code"}})
         self.assertEqual(status, 200)
         status, _ = self.call("POST", "/api/draft/object-types",
-                              {"object_type": {"id": "warehouse"}})
+                              {"object_type": {"id": "depot"}})
         self.assertEqual(status, 422)
         status, _ = self.call("PUT", "/api/draft/object-types/nope",
                               {"object_type": {"id": "nope"}})
@@ -319,15 +320,15 @@ class TestHttpApi(unittest.TestCase):
         status, _ = self.call("DELETE", "/api/draft/object-types/supplier")
         self.assertEqual(status, 422)  # 有链接引用
         status, published = self.call("POST", "/api/definitions/publish",
-                                      {"note": "加仓库"})
+                                      {"note": "加场站"})
         self.assertEqual((status, published["published_version_id"]), (200, 2))
         _, graph = self.call("GET", "/api/ontology")
-        self.assertIn("warehouse", {o["id"] for o in graph["object_types"]})
+        self.assertIn("depot", {o["id"] for o in graph["object_types"]})
         status, _ = self.call("POST", "/api/definitions/rollback",
                               {"version_id": 1})
         self.assertEqual(status, 200)
         _, graph = self.call("GET", "/api/ontology")
-        self.assertNotIn("warehouse", {o["id"] for o in graph["object_types"]})
+        self.assertNotIn("depot", {o["id"] for o in graph["object_types"]})
 
         # q 搜索 + 改期兼容行为（+10 天 422、+5 天成功）
         # q=华强（URL 编码）

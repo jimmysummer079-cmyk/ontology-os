@@ -37,7 +37,7 @@ class AskTest(unittest.TestCase):
         r = self.store.ask("哪些库存低于安全库存？")
         self.assertTrue(r["understood"])
         self.assertEqual([row["inventory_id"] for row in r["rows"]],
-                         ["INV-001"])
+                         ["INV-001", "INV-006", "INV-007"])  # 样例③多仓种子
 
     def test_numeric_threshold_and_status_filter(self):
         self.assertEqual(
@@ -50,7 +50,7 @@ class AskTest(unittest.TestCase):
         self.assertEqual(self.store.ask("A级供应商有几家？")["value"], 1)
         r = self.store.ask("按仓库统计可用库存总和")
         self.assertEqual({row["group"]: row["value"] for row in r["rows"]},
-                         {"WH-DG": 1500, "WH-SZ": 940})
+                         {"WH-DG": 2500, "WH-SZ": 1020, "WH-SH": 260})  # 样例③三仓
 
     def test_code_filter_and_longest_type_match(self):
         self.assertEqual(
