@@ -27,7 +27,7 @@ import threading
 from datetime import date
 from pathlib import Path
 
-from . import functions, rules as rule_engine, traversal
+from . import functions, object_sets, rules as rule_engine, traversal
 from .db import Database, now_iso
 from .validation import validate_definitions, validate_link_type
 
@@ -218,6 +218,174 @@ class Store:
             if type_id == "purchase_order":
                 detail["derived"] = self._derived_for_po(obj)
             return detail
+
+    # ---------------------------------------------------------- 对象集（阶段 1）
+    # 定义按已发布本体校验（类型/属性必须存在），保存的是定义不是命中
+    # 快照：dynamic 每次求值按当前数据持续命中，static 按主键列表解析、
+    # 缺失主键明示。设计与 DSL 见 docs/object-sets.md。
+    MAX_BATCH_TARGETS = 100
+
+    def _normalize_object_set(self, definition):
+        try:
+            return object_sets.normalize_definition(self.ontology, definition)
+        except object_sets.ObjectSetError as exc:
+            raise ValidationError(str(exc), exc.errors) from exc
+
+    def list_object_sets(self):
+        with self._lock:
+            return self.db.list_object_sets()
+
+    def get_object_set(self, set_id):
+        with self._lock:
+            return self.db.get_object_set(set_id)
+
+    def create_object_set(self, definition, actor="demo-user"):
+        with self._lock:
+            normalized = self._normalize_object_set(definition)
+            if self.db.get_object_set(normalized["id"]) is not None:
+                raise ValidationError(
+                    f"对象集 id 重复：{normalized['id']}"
+                    "（改定义请用更新，不要重复创建）")
+            saved = self.db.insert_object_set(normalized, actor)
+            evaluation = self._evaluate_object_set(saved)
+            evaluation["object_set"] = saved
+            return {"ok": True, "object_set": saved,
+                    "evaluation": evaluation}
+
+    def update_object_set(self, set_id, definition):
+        with self._lock:
+            if self.db.get_object_set(set_id) is None:
+                raise NotFoundError(f"对象集不存在：{set_id}")
+            normalized = self._normalize_object_set(
+                {**(definition or {}), "id": set_id})
+            saved = self.db.update_object_set(normalized)
+            evaluation = self._evaluate_object_set(saved)
+            evaluation["object_set"] = saved
+            return {"ok": True, "object_set": saved,
+                    "evaluation": evaluation}
+
+    def delete_object_set(self, set_id):
+        with self._lock:
+            if not self.db.delete_object_set(set_id):
+                raise NotFoundError(f"对象集不存在：{set_id}")
+            return {"ok": True, "deleted": set_id}
+
+    def _evaluate_object_set(self, definition, limit=None):
+        try:
+            return object_sets.evaluate(
+                self.ontology, self.objects, definition, limit=limit)
+        except object_sets.ObjectSetError as exc:
+            raise ValidationError(str(exc), exc.errors) from exc
+
+    def preview_object_set(self, definition, limit=None):
+        """不保存先求值：配置面编辑过滤时看命中，再决定存不存。"""
+        with self._lock:
+            return self._evaluate_object_set(
+                self._normalize_object_set(definition), limit=limit)
+
+    def evaluate_object_set(self, set_id, limit=None):
+        with self._lock:
+            saved = self.db.get_object_set(set_id)
+            if saved is None:
+                raise NotFoundError(f"对象集不存在：{set_id}")
+            result = self._evaluate_object_set(saved, limit=limit)
+            result["object_set"] = saved  # 带回保存元信息（作者/时间）
+            return result
+
+    def _batch_targets(self, set_id, action_id):
+        """批量处置前置校验：集合与动作都存在、动作 target_type 与
+        集合 object_type 一致、目标数不超上限。返回 (求值结果, 动作)。"""
+        evaluation = self.evaluate_object_set(set_id)
+        action = self.action_type(action_id)
+        if action is None:
+            raise ActionRejected(f"动作不存在：{action_id}")
+        if action.get("target_type") != evaluation["object_type"]:
+            raise ActionRejected(
+                f"动作 {action_id} 的 target_type 是 "
+                f"{action.get('target_type')}，与对象集 {set_id} 的 "
+                f"object_type {evaluation['object_type']} 不一致，拒绝批量处置")
+        if evaluation["count"] > self.MAX_BATCH_TARGETS:
+            raise ActionRejected(
+                f"对象集 {set_id} 命中 {evaluation['count']} 个对象，"
+                f"超过单次批量上限 {self.MAX_BATCH_TARGETS}，"
+                "请收窄过滤条件后分批处置")
+        return evaluation, action
+
+    def preview_batch_action(self, set_id, action_id, params=None):
+        """批量处置预检（不改数据、不写审计）：逐目标真查动作的
+        submission_criteria 规则，报谁能处置、谁会被哪条规则拒绝。
+        累计上限/状态机等执行期守卫不在预检范围，执行时仍逐个真查，
+        结果以 apply 的逐条 outcome 为准。"""
+        with self._lock:
+            params = params or {}
+            evaluation, action = self._batch_targets(set_id, action_id)
+            rows = []
+            for target_id in evaluation["object_ids"]:
+                target = self.get_object(evaluation["object_type"], target_id)
+                row = {"target_id": target_id, "eligible": True,
+                       "reason": "", "rule_id": None}
+                try:
+                    params_ctx = self._validate_params(action, params)
+                    if params.get("new_date") and target.get("promise_date"):
+                        params_ctx["reschedule_days"] = (
+                            date.fromisoformat(str(params["new_date"]))
+                            - date.fromisoformat(str(target["promise_date"]))
+                        ).days
+                    self._check_submission_criteria(action, target, params_ctx)
+                except ActionRejected as exc:
+                    row.update({"eligible": False, "reason": str(exc),
+                                "rule_id": exc.detail.get("rule_id")})
+                rows.append(row)
+            for target_id in evaluation["missing_ids"]:
+                rows.append({"target_id": target_id, "eligible": False,
+                             "reason": "对象不存在（static 对象集主键已失效）",
+                             "rule_id": None})
+            return {"ok": True, "dry_run": True, "object_set_id": set_id,
+                    "action": action_id, "count": evaluation["count"],
+                    "eligible": sum(1 for r in rows if r["eligible"]),
+                    "targets": rows}
+
+    def apply_batch_action(self, set_id, action_id, params=None,
+                           actor="demo-user", dry_run=False):
+        """对对象集逐个执行动作（批量处置）：每个目标走完整单动作
+        链路（规则真查、edit_ops、edits+审计、幂等），单个被拒不
+        中断整批，结果逐条报 applied/rejected，部分成功明示不掩盖。
+        params 带 idempotency_key 时按目标派生子键，整批可安全重试。"""
+        with self._lock:
+            if dry_run:
+                return self.preview_batch_action(set_id, action_id, params)
+            params = params or {}
+            evaluation, _action = self._batch_targets(set_id, action_id)
+            results = []
+            for target_id in evaluation["object_ids"]:
+                target_params = dict(params)
+                if target_params.get("idempotency_key"):
+                    target_params["idempotency_key"] = (
+                        f"{target_params['idempotency_key']}:{target_id}")
+                try:
+                    outcome = self.apply_action(
+                        action_id, target_id, target_params, actor)
+                    results.append({"target_id": target_id,
+                                    "outcome": "applied",
+                                    "message": outcome["message"],
+                                    "audit_seq": outcome["audit"]["seq"]})
+                except ActionRejected as exc:
+                    results.append({"target_id": target_id,
+                                    "outcome": "rejected",
+                                    "message": str(exc),
+                                    "rule_id": exc.detail.get("rule_id")})
+            for target_id in evaluation["missing_ids"]:
+                results.append({"target_id": target_id,
+                                "outcome": "rejected",
+                                "message": "对象不存在"
+                                           "（static 对象集主键已失效）",
+                                "rule_id": None})
+            applied = sum(1 for r in results if r["outcome"] == "applied")
+            return {"ok": True, "dry_run": False, "object_set_id": set_id,
+                    "action": action_id, "count": evaluation["count"],
+                    "applied": applied,
+                    "rejected": len(results) - applied,
+                    "results": results}
 
     # ---------------------------------------------------------- 规则试跑（已发布版）
     def rule_view(self, rule):

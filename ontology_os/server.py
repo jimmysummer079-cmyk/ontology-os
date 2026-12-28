@@ -18,6 +18,15 @@ API 一览（前端与 tests 都走这组接口）：
   POST /api/rules/evaluate            {expression, contexts[]} 草稿表达式批量求值（样例同步）
   GET  /api/workbench                 延期订单队列（标记 + derived 派生函数）
   POST /api/actions/<id>              {target_id, params, actor} 执行动作
+  GET  /api/object-sets               对象集定义列表（保存的定义，非命中快照）
+  POST /api/object-sets               {object_set} 保存对象集（id 重复 422）
+  POST /api/object-sets/preview       {object_set, limit} 不保存先求值看命中
+  GET  /api/object-sets/<id>          对象集定义 + 当前求值结果
+  PUT  /api/object-sets/<id>          {object_set} 更新定义
+  DELETE /api/object-sets/<id>        删除定义（不影响对象数据）
+  POST /api/object-sets/<id>/evaluate {limit} 按当前数据求值
+  POST /api/object-sets/<id>/batch-action {action_id, params, dry_run}
+                                      批量处置：dry_run 预检规则，执行逐条报结果
   GET  /api/audit                     审计日志
   POST /api/reset                     全重置（定义回 v1、数据回种子）
   -- 配置面：草稿编辑不影响运行时，发布后生效（§4.3）--
@@ -69,6 +78,15 @@ def required_permission(method, path):
         return "config"  # 草稿含未发布定义，读也要 config；viewer 只读已发布
     if path.startswith("/api/actions/"):
         return "action"
+    if path.startswith("/api/object-sets"):
+        # 求值/预览只读走 read；批量处置是真写走 action；
+        # 保存/更新/删除定义走 config（与草稿编辑同口径）。
+        if path.endswith("/batch-action"):
+            return "action"
+        if method in ("POST", "PUT", "DELETE") and not path.endswith(
+                ("/preview", "/evaluate")):
+            return "config"
+        return "read"
     if path.startswith("/api/"):
         return "read"
     return None
@@ -197,6 +215,11 @@ class Handler(BaseHTTPRequestHandler):
                                    "engine": rule_engine.ENGINE})
             if path == "/api/workbench":
                 return self._json(STORE.workbench())
+            if path == "/api/object-sets":
+                return self._json({"object_sets": STORE.list_object_sets()})
+            if path.startswith("/api/object-sets/"):
+                set_id = unquote(path.split("/")[3])
+                return self._json(STORE.evaluate_object_set(set_id))
             if path == "/api/audit":
                 return self._json({"audit": STORE.audit})
             if path == "/api/definitions/versions":
@@ -267,6 +290,26 @@ class Handler(BaseHTTPRequestHandler):
                                             body.get("params") or {},
                                             self.identity.subject)
                 return self._json(result)
+            if path == "/api/object-sets":
+                return self._json(STORE.create_object_set(
+                    _unwrap(body, "object_set"), self.identity.subject))
+            if path == "/api/object-sets/preview":
+                return self._json(STORE.preview_object_set(
+                    _unwrap(body, "object_set"), limit=body.get("limit")))
+            if path.startswith("/api/object-sets/"):
+                parts = path.split("/")  # ['', 'api', 'object-sets', id, verb]
+                if len(parts) == 5:
+                    set_id = unquote(parts[3])
+                    if parts[4] == "evaluate":
+                        return self._json(STORE.evaluate_object_set(
+                            set_id, limit=body.get("limit")))
+                    if parts[4] == "batch-action":
+                        # actor 以身份为准，与单动作同口径
+                        return self._json(STORE.apply_batch_action(
+                            set_id, body.get("action_id", ""),
+                            body.get("params") or {},
+                            self.identity.subject,
+                            dry_run=bool(body.get("dry_run"))))
             if path == "/api/draft/object-types":
                 return self._json(STORE.add_draft_object_type(
                     _unwrap(body, "object_type")))
@@ -289,6 +332,9 @@ class Handler(BaseHTTPRequestHandler):
         def route():
             body = self._body()
             parts = path.split("/")  # ['', 'api', 'draft', <kind>, <id>]
+            if len(parts) == 4 and parts[2] == "object-sets":
+                return self._json(STORE.update_object_set(
+                    unquote(parts[3]), _unwrap(body, "object_set")))
             if len(parts) == 5 and parts[2] == "draft":
                 kind, item_id = parts[3], unquote(parts[4])
                 if kind == "object-types":
@@ -309,6 +355,8 @@ class Handler(BaseHTTPRequestHandler):
 
         def route():
             parts = path.split("/")  # ['', 'api', 'draft', <kind>, <id>]
+            if len(parts) == 4 and parts[2] == "object-sets":
+                return self._json(STORE.delete_object_set(unquote(parts[3])))
             if len(parts) == 5 and parts[2] == "draft":
                 kind, item_id = parts[3], unquote(parts[4])
                 if kind == "object-types":

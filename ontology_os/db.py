@@ -68,10 +68,17 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
     result_json  TEXT NOT NULL,
     created_at   TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS object_sets (
+    id              TEXT PRIMARY KEY,
+    definition_json TEXT NOT NULL,
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL,
+    created_by      TEXT NOT NULL DEFAULT ''
+);
 """
 
 TABLES = ("meta", "definition_versions", "objects", "allocations",
-          "edits", "audit", "idempotency_keys")
+          "edits", "audit", "idempotency_keys", "object_sets")
 
 
 def now_iso():
@@ -280,3 +287,46 @@ class Database:
                  "changes": json.loads(r["changes_json"]), "rule_ref": r["rule_ref"],
                  "message": r["message"]}
                 for r in self.conn.execute("SELECT * FROM audit ORDER BY seq")]
+
+    # ------------------------------------------------------------ 对象集
+    # 保存的是定义（dynamic 过滤 / static 主键列表），不是命中快照：
+    # 求值永远按当前对象数据走，见 ontology_os/object_sets.py。
+    @staticmethod
+    def _object_set_row(row):
+        definition = json.loads(row["definition_json"])
+        definition.update({"created_at": row["created_at"],
+                           "updated_at": row["updated_at"],
+                           "created_by": row["created_by"]})
+        return definition
+
+    def list_object_sets(self):
+        return [self._object_set_row(r) for r in self.conn.execute(
+            "SELECT * FROM object_sets ORDER BY id")]
+
+    def get_object_set(self, set_id):
+        row = self.conn.execute(
+            "SELECT * FROM object_sets WHERE id=?", (set_id,)).fetchone()
+        return self._object_set_row(row) if row else None
+
+    def insert_object_set(self, definition, actor):
+        at = now_iso()
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO object_sets(id, definition_json, created_at, "
+                "updated_at, created_by) VALUES(?, ?, ?, ?, ?)",
+                (definition["id"], _dump(definition), at, at, actor or ""))
+        return self.get_object_set(definition["id"])
+
+    def update_object_set(self, definition):
+        with self.conn:
+            cur = self.conn.execute(
+                "UPDATE object_sets SET definition_json=?, updated_at=? "
+                "WHERE id=?",
+                (_dump(definition), now_iso(), definition["id"]))
+        return self.get_object_set(definition["id"]) if cur.rowcount else None
+
+    def delete_object_set(self, set_id):
+        with self.conn:
+            cur = self.conn.execute(
+                "DELETE FROM object_sets WHERE id=?", (set_id,))
+        return cur.rowcount > 0

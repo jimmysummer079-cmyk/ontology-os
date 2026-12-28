@@ -8,7 +8,7 @@ Palantir 式**语义 + 动能**双半本体的可运行实现：对象/属性/�
 > MCP 网关、定义驱动动作引擎、发布校验、事务一致性、通用链接遍历、AI 起草
 > （手动/mock 通道）、物化规划器最小版，**122 个测试全过**。项目名、协议为占位
 > 默认（ontology-os / Apache-2.0），待项目所有者拍板。样例数据全部虚构。
-> 未含：改期防绕过/状态机/幂等（P0-5）、决策表、对象集、企业连接器、问数。
+> 未含：决策表、企业连接器、问数。对象集最小版见 docs/object-sets.md。
 > 架构设计见上级目录 `../architecture-design.md`（§13 样例交付、§14 路线图、§15 仓库结构）。
 
 ## 一条命令启动
@@ -122,6 +122,9 @@ MCP 网关（只读工具 + 动作提议 + 审批，写不直改数据）见
 | `GET /api/workbench` | 延期队列（标记 + 风险分/齐套率） |
 | `POST /api/actions/<id>` `{target_id, params, actor}` | 执行催交/改期/升级（拒绝 422 + 规则说明） |
 | `POST /api/traverse` `{type,id,depth,...}` | 通用链接遍历（按链接定义） |
+| `GET/POST /api/object-sets`、`GET/PUT/DELETE /api/object-sets/<id>` | 对象集定义保存/复用（dynamic 过滤 DSL / static 主键列表） |
+| `POST /api/object-sets/preview`、`POST /api/object-sets/<id>/evaluate` | 对象集求值（预览不保存 / 已保存按当前数据） |
+| `POST /api/object-sets/<id>/batch-action` `{action_id, params, dry_run}` | 对象集批量处置（dry_run 预检规则，执行逐条报结果） |
 | `GET /api/audit` | 审计日志（需 audit 权限；演示模式回环可用） |
 | `GET /api/draft` | 草稿定义（ontology + rules） |
 | `POST/PUT/DELETE /api/draft/object-types[/<id>]` | 草稿对象类型增改删（有链接引用拒绝删） |
@@ -177,13 +180,13 @@ make test        # 或 python3 -m unittest discover -s tests -v
 | 前端 | React + Vite + React Flow 图谱编辑（拖拽/连线/编辑/发布） | 决策表编辑器、问数界面 |
 | 后端 | 标准库 http.server + SQLite 持久化、版本发布/回滚 | FastAPI/PG（接口不变时再换） |
 | 规则引擎 | zen-engine 可选嵌入；无 zen 时受限求值器 | ZEN 正式依赖 + 决策表 + 表达式→SQL 下推 |
-| 动作执行 | 按已发布定义执行：target_type 找目标、submission_criteria 逐条真查、edit_ops 声明式编辑（P0-2，见 docs/p0-2-runtime-alignment.md） | 函数运行时、对象集批量动作 |
+| 动作执行 | 按已发布定义执行：target_type 找目标、submission_criteria 逐条真查、edit_ops 声明式编辑（P0-2，见 docs/p0-2-runtime-alignment.md） | 函数运行时、批量处置前端 |
 | 对象详情 | 通用链接遍历（方向/深度/环处理，`POST /api/traverse`，见 docs/generic-link-traversal.md） | 分页与列级过滤深化 |
 | AI 起草 | 手动/mock 通道最小版（`draft-rule` CLI，复用校验器与中文投影、provenance，见 docs/ai-drafting.md） | 真实 LLM 通道 + 审核队列 |
 | 物化规划器 | 最小版（对象粒度推荐、扇出规避、不可再聚合标记，见 docs/materialization-planner.md） | 增量水位刷新 + DuckDB/DWS 落地 |
 | 企业连接器 | **未做**（映射只声明、种子模拟；通知/webhook 只写审计） | 图库/DWS/ERP webhook 实测（第三阶段） |
 | 鉴权/MCP | REST token 鉴权（角色/权限分离、denied 审计）+ MCP 网关最小版（只读/提议/审批） | OIDC/SSO、行列级权限、标记 |
-| 治理/其他 | 单草稿+发布/回滚，无分支评审；改期防绕过/状态机/幂等、决策表、对象集未做 | 分支评审、问数、SDK、多租户 |
+| 治理/其他 | 单草稿+发布/回滚，无分支评审；决策表未做；对象集最小版已落地（docs/object-sets.md），工作台队列切换待前端 | 分支评审、问数、SDK、多租户 |
 
 MVP 证明的是闭环本身：**同一套定义**驱动配置面图谱/三联体与用户面工作台/动作/
 审计，配置改完发布即生效，规则真的约束动作，状态重启不丢。接真实数据走连接器

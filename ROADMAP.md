@@ -21,7 +21,7 @@
 ### 阶段 1：可配置补全（让定义真正驱动运行）
 
 > 2026-12-28 集成进展：声明式动作 edits+提交条件动态绑定 ✅、通用链接遍历 ✅；
-> 决策表、对象集未交付。另已提前集成 REST 鉴权、发布校验、事务一致性。
+> 决策表未交付；对象集最小版已落地（docs/object-sets.md）。另已提前集成 REST 鉴权、发布校验、事务一致性。
 - 目标：消除 MVP 硬编码，数据/规则/动作配置改完发布即全链路生效。
 - 交付：
   1. **声明式动作 edits + 提交条件动态绑定**：动作定义里的 edits、submission_criteria
@@ -91,7 +91,7 @@
 | 对象↔表/字段映射、冲突策略 | Object Data Funnel / backing dataset | ✅ 声明已有；同步管道阶段 3 |
 | 接口/共享属性/值类型 | Interface / Shared Property / Value Type | 📋 阶段 1–3 |
 | 派生属性/指标 | Derived Property / Metric | 🔶 函数已有；声明化阶段 1 |
-| 对象集 static/dynamic | Object Set | 📋 阶段 1 |
+| 对象集 static/dynamic | Object Set | 🔶 最小版已落地（定义/保存/求值/批量处置，工作台切换待前端） |
 | 关系遍历 search around | Object Explorer | 🔶 硬编码遍历；通用化阶段 1 |
 | 物化/索引加速查询 | Object Storage v2 / OMS·OSS | 📋 物化规划器阶段 2 |
 | 智能问数（受控工具） | AIP / OSDK | 📋 阶段 2 |
