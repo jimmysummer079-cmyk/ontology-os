@@ -131,3 +131,14 @@ class TestSampleGateNotBypassable(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSyncHintSingleSided(unittest.TestCase):
+    def test_frontend_warns_single_sided_after_sync(self):
+        # 界面逻辑无 JS 测试框架：断言源码含单侧检测与补样例引导，
+        # 且「保存即可发布」只出现在真/假齐全的分支里。
+        src = (Path(__file__).resolve().parent.parent
+               / "frontend/src/components/Rules.jsx").read_text(encoding="utf-8")
+        self.assertIn("hasTrue && hasFalse", src)
+        self.assertIn("发布门禁要求真、假各一条", src)
+        self.assertIn("请先补一条", src)

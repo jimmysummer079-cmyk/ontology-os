@@ -127,6 +127,18 @@ def _validate_object_types(ontology, errors):
         title = ot.get("title_key")
         if title and prop_ids and title not in prop_ids:
             errors.append(f"{label} title_key 不在属性内：{title}")
+        machine = ot.get("state_machine")
+        if machine is not None:
+            transitions = machine.get("transitions") if \
+                isinstance(machine, dict) else None
+            if not isinstance(transitions, dict) or not transitions or \
+                    not all(isinstance(v, list) for v in
+                            transitions.values()):
+                errors.append(f"{label} state_machine.transitions 须为"
+                              "非空对象（状态 -> 可转状态数组）")
+            elif machine.get("property", "status") not in prop_ids:
+                errors.append(f"{label} state_machine.property 不在属性内："
+                              f"{machine.get('property')}")
     return by_id
 
 
@@ -267,6 +279,11 @@ def _validate_actions(ontology, by_id, rule_ids, errors):
             ref_id = ref[len("rule:"):] if ref.startswith("rule:") else ref
             if ref_id not in rule_ids:
                 errors.append(f"{label} 的提交条件引用了不存在的规则：{item}")
+        cumulative = action.get("cumulative_limit")
+        if cumulative is not None:
+            if not isinstance(cumulative, dict) or \
+                    not isinstance(cumulative.get("max_days"), (int, float)):
+                errors.append(f"{label} cumulative_limit 须含数字 max_days")
 
 
 def _validate_rules(rules, by_id, errors):

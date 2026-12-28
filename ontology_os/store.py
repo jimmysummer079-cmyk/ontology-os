@@ -21,6 +21,7 @@
 
 import contextlib
 import copy
+import hashlib
 import json
 import threading
 from datetime import date
@@ -601,7 +602,8 @@ class Store:
                                      "denied", {}, message=message)
 
     def _commit_action(self, action_id, target_type, target, actor, changes,
-                       rule_ref, message):
+                       rule_ref, message, idempotency=None,
+                       result_template=None):
         """成功动作三件套同事务落库：对象变更 + edits + audit。"""
         at = now_iso()
         pk_field = self.object_type(target_type)["primary_key"]
@@ -612,6 +614,20 @@ class Store:
                                           changes, rule_ref)
             seq = self.db.insert_audit(at, actor, action_id, target_id,
                                        "applied", changes, rule_ref, message)
+            if idempotency:
+                # 幂等记录与动作同事务：提交失败不留键，可安全重试（P0-5）
+                stored = {**(result_template or {}),
+                          "object": copy.deepcopy(target),
+                          "audit": {"seq": seq, "at": at, "actor": actor,
+                                    "action": action_id,
+                                    "target": target_id,
+                                    "outcome": "applied",
+                                    "changes": changes,
+                                    "rule_ref": rule_ref,
+                                    "message": message},
+                          "message": message}
+                self.db.insert_idempotency(idempotency[0], idempotency[1],
+                                           stored)
         # 事务已提交：此时才把动作副本换入内存（P0-4，失败时内存保持旧值）
         objs = self.objects.get(target_type, [])
         for i, old in enumerate(objs):
@@ -861,6 +877,86 @@ class Store:
         target.update(working)
         return changes
 
+    # -------------------------------------------------- P0-5 守卫
+    # 旧版本定义没有 cumulative_limit / state_machine 时的兼容默认
+    # （与种子定义等价），新定义以声明为准。
+    _LEGACY_CUMULATIVE = {"reschedule_po": {
+        "property": "promise_date", "max_days": 7,
+        "approval_param": "approval_by"}}
+    _LEGACY_STATE_MACHINE = {"purchase_order": {
+        "property": "status",
+        "transitions": {
+            "open": ["expediting", "rescheduled", "escalated"],
+            "expediting": ["expediting", "rescheduled", "escalated"],
+            "rescheduled": ["rescheduled", "escalated"],
+            "escalated": ["escalated", "rescheduled"],
+            "frozen": [],
+        }}}
+
+    @staticmethod
+    def _idempotency_fingerprint(action_id, target_id, actor, params):
+        payload = {"action": action_id, "target": str(target_id),
+                   "actor": actor,
+                   "params": {k: v for k, v in params.items()
+                              if k != "idempotency_key"}}
+        raw = json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                         default=str)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def _check_cumulative_limit(self, action, target_id, target,
+                                params, params_ctx, actor):
+        """改期累计上限（P0-5）：以首次改期前的原始日期为基准累计，
+        多次小改期不能绕过单次上限；超限须审批人（异于操作者）放行。
+        返回审计备注（无累计配置或未超限时为空串）。"""
+        config = action.get("cumulative_limit") or \
+            self._LEGACY_CUMULATIVE.get(action["id"])
+        if not config or "reschedule_days" not in params_ctx:
+            return ""
+        prop = config.get("property", "promise_date")
+        max_days = config.get("max_days", 7)
+        original = target.get(prop)
+        for edit in self.edits:  # edits 按时间序，首条改期的 from 即原始值
+            if (edit["action"] == action["id"]
+                    and str(edit["target"]) == str(target_id)
+                    and prop in (edit.get("changes") or {})):
+                original = edit["changes"][prop].get("from", original)
+                break
+        try:
+            cumulative = (date.fromisoformat(str(params["new_date"]))
+                          - date.fromisoformat(str(original))).days
+        except (KeyError, ValueError):
+            return ""
+        params_ctx["cumulative_reschedule_days"] = cumulative
+        if cumulative <= max_days:
+            return ""
+        approval = params.get(config.get("approval_param", "approval_by"))
+        if not approval or str(approval) == str(actor):
+            raise ActionRejected(
+                f"改期累计已达 {cumulative} 天（原始交期 {original} 起算），"
+                f"超过累计上限 {max_days} 天，多次小改期不能绕过单次上限；"
+                "须采购经理审批：请提供 approval_by（审批人，须异于操作者）"
+                "后重试。")
+        return f"累计改期 {cumulative} 天超上限 {max_days} 天，经 {approval} 审批放行"
+
+    def _check_state_machine(self, type_def, target_type, before, after):
+        """状态机校验（P0-5）：非法状态转换在提交前拒绝。"""
+        config = (type_def or {}).get("state_machine") or \
+            self._LEGACY_STATE_MACHINE.get(target_type)
+        if not config:
+            return
+        prop = config.get("property", "status")
+        transitions = config.get("transitions") or {}
+        current, nxt = before.get(prop), after.get(prop)
+        if current not in transitions:
+            raise ActionRejected(
+                f"对象当前{prop}={current!r} 不在状态机定义内，拒绝执行"
+                "（请先修正数据或状态机定义）。")
+        if nxt != current and nxt not in transitions[current]:
+            raise ActionRejected(
+                f"非法状态转换：{current} → {nxt} 不在状态机允许的转换内"
+                f"（{current} 只能转到 {transitions[current] or '无（终态）'}），"
+                "拒绝执行。")
+
     def apply_action(self, action_id, target_id, params=None, actor="demo-user"):
         """唯一写入口，按已发布动作定义执行：
         查定义 -> 按 target_type 找目标（只读拦截）-> 参数校验 ->
@@ -868,7 +964,24 @@ class Store:
         edits+审计。拒绝也写审计（outcome=rejected、不写 edits）。"""
         with self._lock:
             params = params or {}
+            idem_key = params.get("idempotency_key")
+            idem = None
             try:
+                if idem_key is not None:
+                    if not isinstance(idem_key, str) or not idem_key.strip():
+                        raise ActionRejected(
+                            "idempotency_key 须为非空字符串。")
+                    fingerprint = self._idempotency_fingerprint(
+                        action_id, target_id, actor, params)
+                    existing = self.db.get_idempotency(idem_key)
+                    if existing is not None:
+                        if existing["fingerprint"] != fingerprint:
+                            raise ActionRejected(
+                                f"幂等键冲突：{idem_key} 已用于不同的"
+                                "动作/目标/参数，拒绝执行（请换新键）。")
+                        return {**existing["result"],
+                                "idempotent_replay": True}
+                    idem = (idem_key, fingerprint)
                 action = self.action_type(action_id)
                 if action is None:
                     raise ActionRejected(f"动作不存在：{action_id}")
@@ -903,7 +1016,11 @@ class Store:
                         pass  # 日期格式已在参数校验拦截；目标日期异常则不推导
                 criteria = self._check_submission_criteria(
                     action, target, params_ctx)
+                approval_note = self._check_cumulative_limit(
+                    action, target_id, target, params, params_ctx, actor)
                 changes = self._apply_edit_ops(action, target, params_ctx)
+                self._check_state_machine(type_def, target_type, found,
+                                          target)
             except ActionRejected as exc:
                 self._write_audit(action_id, target_id, actor, "rejected", {},
                                   rule_ref=exc.detail.get("rule_id"),
@@ -942,10 +1059,13 @@ class Store:
             if criteria:
                 message += "（提交条件 " + "、".join(
                     c["rule_id"] for c in criteria) + " 通过）"
+            if approval_note:
+                message += f"（{approval_note}）"
             try:
-                audit = self._commit_action(action_id, target_type, target,
-                                            actor, changes, rule_ref,
-                                            message)
+                audit = self._commit_action(
+                    action_id, target_type, target, actor, changes,
+                    rule_ref, message, idempotency=idem,
+                    result_template=dict(result))
             except Exception as exc:
                 # 提交失败：事务已回滚、内存未换入（P0-4）；包装成可读拒绝
                 wrapped = ActionRejected(f"动作执行失败：{exc}")

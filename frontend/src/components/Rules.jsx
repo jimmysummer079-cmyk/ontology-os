@@ -125,9 +125,15 @@ function RuleEditor({ rule, published, ontology, mutate, notify, onDeleted }) {
     const synced = tests.map((t, i) => ({ ...t, expect: res.data.results[i] }));
     set({ tests: synced });
     const flipped = synced.filter((t, i) => t.expect !== tests[i].expect).length;
-    setSyncOut({ ok: true, text: `已按当前表达式同步 ${synced.length} 条样例期望`
+    const hasTrue = synced.some((t) => t.expect);
+    const hasFalse = synced.some((t) => !t.expect);
+    const tail = hasTrue && hasFalse
+      ? '；保存草稿后即可发布。'
+      : `；但同步后只剩${hasTrue ? '真' : '假'}样例，发布门禁要求真、假各一条，`
+        + `请先补一条${hasTrue ? '假' : '真'}样例（改输入使其${hasTrue ? '未命中' : '命中'}）再保存发布。`;
+    setSyncOut({ ok: hasTrue && hasFalse, text: `已按当前表达式同步 ${synced.length} 条样例期望`
       + (flipped ? `（${flipped} 条期望被翻转，请确认这正是新规则意图）` : '（期望无变化）')
-      + '；保存草稿后即可发布。' });
+      + tail });
   };
 
   const save = async () => {

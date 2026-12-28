@@ -62,9 +62,16 @@ CREATE TABLE IF NOT EXISTS audit (
     rule_ref     TEXT,
     message      TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+    key          TEXT PRIMARY KEY,
+    fingerprint  TEXT NOT NULL,
+    result_json  TEXT NOT NULL,
+    created_at   TEXT NOT NULL
+);
 """
 
-TABLES = ("meta", "definition_versions", "objects", "allocations", "edits", "audit")
+TABLES = ("meta", "definition_versions", "objects", "allocations",
+          "edits", "audit", "idempotency_keys")
 
 
 def now_iso():
@@ -150,6 +157,22 @@ class Database:
                 ontology, rules, seed_data,
                 "样例定义 v1（examples/supply-chain）")
 
+
+    # ------------------------------------------------------------ 幂等键
+    def get_idempotency(self, key):
+        row = self.conn.execute(
+            "SELECT fingerprint, result_json FROM idempotency_keys "
+            "WHERE key=?", (key,)).fetchone()
+        if row is None:
+            return None
+        return {"fingerprint": row["fingerprint"],
+                "result": json.loads(row["result_json"])}
+
+    def insert_idempotency(self, key, fingerprint, result):
+        self.conn.execute(
+            "INSERT INTO idempotency_keys(key, fingerprint, result_json, "
+            "created_at) VALUES(?, ?, ?, ?)",
+            (key, fingerprint, _dump(result), now_iso()))
 
     # ------------------------------------------------------------ 定义版本
     def _insert_version(self, ontology, rules, note):
