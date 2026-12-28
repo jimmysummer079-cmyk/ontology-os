@@ -22,8 +22,9 @@ def main():
                                      description="开源企业本体系统 MVP")
     sub = parser.add_subparsers(dest="command", required=True)
     p_serve = sub.add_parser("serve", help="启动 Web 界面与 API")
-    p_serve.add_argument("--host", default="127.0.0.1")
-    p_serve.add_argument("--port", type=int, default=8765)
+    p_serve.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"))
+    p_serve.add_argument("--port", type=int,
+                         default=int(os.environ.get("PORT", "8765")))
     p_serve.add_argument("--db", default=None,
                          help="SQLite 文件路径（默认 ./data/ontology.db，"
                               "或环境变量 ONTOLOGY_OS_DB；:memory: 为内存库）")
