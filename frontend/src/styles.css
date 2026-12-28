@@ -195,6 +195,10 @@ th { color: var(--muted); font-weight: 600; }
 .three .col { background: #0e1830; border: 1px solid #1e2c4a; border-radius: 10px; padding: 12px; }
 .three .col h4 { margin-top: 0; }
 .projection { font-size: 15px; color: #c9f2e4; }
+.warn-banner { background: #4a3a14; border: 1px solid var(--amber); color: #ffd98a;
+  border-radius: 8px; padding: 8px 10px; font-size: 13px; margin: 8px 0; }
+.source-banner { background: #123a3a; border: 1px solid var(--teal); color: #b8f2ee;
+  border-radius: 8px; padding: 8px 10px; font-size: 13px; margin: 8px 0; }
 .validate-card { border-top: 1px solid var(--border); margin-top: 14px; padding-top: 6px; }
 
 /* ---------- 动作定义 ---------- */

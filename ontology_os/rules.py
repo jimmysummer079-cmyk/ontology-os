@@ -16,6 +16,7 @@
 """
 
 import ast
+import re
 
 try:  # zen 是可选依赖：装了就用，没装零依赖也能跑
     import zen as _zen
@@ -183,3 +184,43 @@ def chinese_projection(rule):
                      (" and ", " 且 "), (" or ", " 或 "), ("not ", "非 ")]:
         text = text.replace(src, dst)
     return text
+
+
+_CN_NUM = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
+           "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+
+
+def _numbers_in(text):
+    """抽文本里的数字（阿拉伯 + 简单中文数字），归一为 int/float 集合。"""
+    nums = set()
+    for raw in re.findall(r"\d+(?:\.\d+)?", text or ""):
+        value = float(raw)
+        nums.add(int(value) if value.is_integer() else value)
+    for ch in (text or ""):
+        if ch in _CN_NUM:
+            nums.add(_CN_NUM[ch])
+    return nums
+
+
+def prose_projection_check(rule):
+    """语文原文与中文投影的数字一致性检查（Miller P0）。
+
+    规则收紧（如延期 >3 改 >2）后若语文原文没同步，原文里的 3 在投影里
+    找不到 -> mismatch，界面醒目提示语文原文可能过期。只查「原文数字
+    不在投影中」一个方向：投影可含原文未提的下限（如 >= 0），不误报。
+    """
+    projection = chinese_projection(rule) if rule.get("expression") else ""
+    prose_nums = _numbers_in(rule.get("prose_zh", ""))
+    proj_nums = _numbers_in(projection)
+    missing = sorted(prose_nums - proj_nums)
+    return {
+        "mismatch": bool(missing),
+        "prose_numbers": sorted(prose_nums),
+        "projection_numbers": sorted(proj_nums),
+        "missing_in_projection": missing,
+        "message": (
+            f"⚠ 语文原文与中文投影数字不一致：原文含 {missing}，"
+            f"投影为「{projection}」。语文原文可能已过期，"
+            "请同步修改语文原文（或确认表达式写对了）后再发布。"
+            if missing else ""),
+    }

@@ -29,7 +29,7 @@ import threading
 from datetime import date
 from pathlib import Path
 
-from . import functions, object_sets, rules as rule_engine, traversal
+from . import ask as ask_engine, functions, object_sets, rules as rule_engine, traversal
 from .db import Database, now_iso
 from .validation import validate_definitions, validate_link_type
 
@@ -220,6 +220,12 @@ class Store:
             if type_id == "purchase_order":
                 detail["derived"] = self._derived_for_po(obj)
             return detail
+
+    def ask(self, question):
+        """智能问数（用户面）：规则解析自然语言 -> 对象查询 -> 带出处回答。"""
+        with self._lock:
+            return ask_engine.AskEngine(self.ontology, self.objects).ask(
+                question)
 
     def global_search(self, q, limit=50):
         """全局搜索（用户面）：跨全部对象类型按任一标量字段模糊匹配。
@@ -451,22 +457,51 @@ class Store:
                     "rejected": len(results) - applied,
                     "results": results}
 
-    # ---------------------------------------------------------- 规则试跑（已发布版）
+    # ---------------------------------------------- 规则试跑（草稿优先，标注来源）
     def rule_view(self, rule):
         view = copy.deepcopy(rule)
         view["projection_zh"] = (rule_engine.chinese_projection(rule)
                                  if rule.get("expression") else "")
+        view["prose_check"] = rule_engine.prose_projection_check(rule)
         view["engine"] = rule_engine.ENGINE
         return view
 
-    def try_rule(self, rule_id, context):
+    def try_rule(self, rule_id, context, draft_rule=None):
+        """试跑优先跑草稿（Miller P0：试跑/投影与草稿错位）。
+
+        draft_rule 为界面当前未保存表单；未传时用服务端已保存草稿。
+        草稿与已发布版一致时标注 published；不一致标注 draft，并附
+        已发布版同上下文结果对照，界面醒目提示跑的是哪一版。
+        """
         with self._lock:
-            rule = self.rule(rule_id)
-            if rule is None:
+            published = self.rule(rule_id)
+            saved_draft = next((r for r in self._draft_rules
+                                if r["id"] == rule_id), None)
+            candidate = draft_rule or saved_draft or published
+            if candidate is None:
                 raise ActionRejected(f"规则不存在：{rule_id}")
-            result = rule_engine.evaluate(rule["expression"], context)
-            return {"rule_id": rule_id, "expression": rule["expression"],
-                    "projection_zh": rule_engine.chinese_projection(rule),
+            keys = ("expression", "prose_zh", "bindings")
+            is_draft = published is None or any(
+                candidate.get(k) != published.get(k) for k in keys)
+            result = rule_engine.evaluate(candidate["expression"], context)
+            published_result = None
+            if is_draft and published is not None:
+                try:
+                    published_result = bool(rule_engine.evaluate(
+                        published["expression"], context))
+                except rule_engine.ExpressionError:
+                    published_result = None
+            source = "draft" if is_draft else "published"
+            return {"rule_id": rule_id, "expression": candidate["expression"],
+                    "projection_zh": rule_engine.chinese_projection(candidate),
+                    "prose_check": rule_engine.prose_projection_check(candidate),
+                    "source": source,
+                    "source_label": ("草稿版（未发布）" if is_draft
+                                     else "已发布版"),
+                    "published_result": published_result,
+                    "differs_from_published": (
+                        published_result is not None
+                        and published_result != bool(result)),
                     "context": context, "result": bool(result),
                     "engine": rule_engine.ENGINE}
 

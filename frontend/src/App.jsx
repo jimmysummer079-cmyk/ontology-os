@@ -8,6 +8,7 @@ import Rules from './components/Rules.jsx';
 import Actions from './components/Actions.jsx';
 import Workbench from './components/Workbench.jsx';
 import Cargo from './components/Cargo.jsx';
+import Ask from './components/Ask.jsx';
 import Objects from './components/Objects.jsx';
 import ObjectSets from './components/ObjectSets.jsx';
 import Audit from './components/Audit.jsx';
@@ -20,6 +21,7 @@ const TABS = [
   { id: 'decision-tables', group: '配置面', label: '决策表' },
   { id: 'work', group: '用户面', label: '延期工作台' },
   { id: 'cargo', group: '用户面', label: '货在哪' },
+  { id: 'ask', group: '用户面', label: '问数' },
   { id: 'objects', group: '用户面', label: '对象浏览器' },
   { id: 'object-sets', group: '用户面', label: '对象集' },
   { id: 'audit', group: '用户面', label: '审计日志' },
@@ -217,6 +219,9 @@ export default function App() {
             )}
             {tab === 'cargo' && (
               <Cargo refreshKey={userRefreshKey} notify={notify} />
+            )}
+            {tab === 'ask' && (
+              <Ask notify={notify} />
             )}
             {tab === 'objects' && (
               <Objects ontology={published.ontology} refreshKey={userRefreshKey}

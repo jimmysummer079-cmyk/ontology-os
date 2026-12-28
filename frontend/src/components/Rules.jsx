@@ -4,6 +4,31 @@ import { Badge, Empty, Field, Modal } from './common.jsx';
 
 const KIND_ZH = { validation: '校验规则', decision: '判定规则', derivation: '派生规则' };
 
+// 与后端 rules.chinese_projection 同口径：投影按当前草稿表单实时拼，
+// 不再拿已发布版投影冒充草稿（Miller P0 错位）。
+function draftProjection(form) {
+  let text = form.expression || '';
+  [...(form.bindings || [])].sort((a, b) => b.alias.length - a.alias.length)
+    .forEach((b) => { text = text.split(b.alias).join(b.label_zh || b.alias); });
+  [['<=', '≤'], ['>=', '≥'], ['!=', '≠'], ['==', '='],
+   [' and ', ' 且 '], [' or ', ' 或 '], ['not ', '非 ']]
+    .forEach(([src, dst]) => { text = text.split(src).join(dst); });
+  return text;
+}
+
+const CN_NUM = { 零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 };
+function numbersIn(text) {
+  const nums = new Set();
+  ((text || '').match(/\d+(?:\.\d+)?/g) || []).forEach((raw) => nums.add(Number(raw)));
+  [...(text || '')].forEach((ch) => { if (ch in CN_NUM) nums.add(CN_NUM[ch]); });
+  return nums;
+}
+// 与后端 prose_projection_check 同口径：原文数字不在投影中 = 原文可能过期。
+function proseMismatch(form, projection) {
+  const proj = numbersIn(projection);
+  return [...numbersIn(form.prose_zh)].filter((n) => !proj.has(n)).sort((a, b) => a - b);
+}
+
 export default function Rules({ draftRules, publishedRules, ontology, mutate, notify }) {
   const [selectedId, setSelectedId] = useState(null);
   const [newOpen, setNewOpen] = useState(false);
@@ -34,7 +59,8 @@ export default function Rules({ draftRules, publishedRules, ontology, mutate, no
               onClick={() => setSelectedId(r.id)}>
               <span className="list-item-title">{r.display_name}</span>
               <span className="hint"><code>{r.id}</code> · {KIND_ZH[r.kind] || r.kind}
-                {publishedRules.some((p) => p.id === r.id) ? '' : ' · 草稿新增'}</span>
+                {publishedRules.some((p) => p.id === r.id) ? '' : ' · 草稿新增'}
+                {r.prose_check?.mismatch ? ' · ⚠ 语文/投影数字不一致' : ''}</span>
             </button>
           ))}
           {!draftRules.length && <Empty>暂无规则，点「新增规则」建第一条。</Empty>}
@@ -90,12 +116,21 @@ function RuleEditor({ rule, published, ontology, mutate, notify, onDeleted }) {
     let context;
     try { context = JSON.parse(ctxText); }
     catch (e) { setTryOut({ ok: false, text: `上下文 JSON 不合法：${e.message}` }); return; }
-    const res = await post(`/api/rules/${encodeURIComponent(rule.id)}/try`, { context });
+    // 草稿优先：把当前表单（未保存也算）发给后端试跑，结果标注来源版。
+    const res = await post(`/api/rules/${encodeURIComponent(rule.id)}/try`, {
+      context,
+      draft_rule: { expression: form.expression, prose_zh: form.prose_zh, bindings: form.bindings },
+    });
     if (ok(res)) {
+      const d = res.data;
       setTryOut({
         ok: true,
-        text: `试跑结果：${res.data.result ? '真（命中）' : '假（未命中）'}（引擎 ${res.data.engine || ''}）`
-          + (dirty ? '。注意：试跑执行的是后端已发布版规则，草稿改动发布后才参与试跑。' : ''),
+        text: `【跑的是${d.source_label}】试跑结果：${d.result ? '真（命中）' : '假（未命中）'}`
+          + `（引擎 ${d.engine || ''}，投影：${d.projection_zh}）`
+          + (d.source === 'draft' && d.published_result !== null
+            ? `；已发布版同上下文为${d.published_result ? '真' : '假'}`
+              + (d.differs_from_published ? '，与草稿结果不同，发布后行为将改变。' : '，与草稿一致。')
+            : ''),
       });
     } else {
       setTryOut({ ok: false, text: `✗ 试跑失败：${errText(res)}` });
@@ -194,10 +229,24 @@ function RuleEditor({ rule, published, ontology, mutate, notify, onDeleted }) {
         </div>
         <div className="col">
           <h4>② 中文投影（只读，读到的 = 执行的）</h4>
-          <p className="projection">{published?.projection_zh || '（草稿新增规则尚无投影，发布后由后端按表达式 + 绑定确定性拼句生成。）'}</p>
-          {dirty && published && (
-            <p className="hint">草稿已改动：上方投影对应已发布版表达式；发布后按新表达式重算，若与语文原文对不上，说明表达式写错了。</p>
-          )}
+          {(() => {
+            const proj = draftProjection(form);
+            const missing = proseMismatch(form, proj);
+            const differs = published && published.projection_zh !== proj;
+            return (<>
+              <p className="source-banner">下方投影按<strong>当前草稿</strong>实时拼句
+                {differs ? '，与已发布版不同（未发布前线上仍跑已发布版）' : ''}。</p>
+              <p className="projection">{proj || '（表达式为空）'}</p>
+              {missing.length > 0 && (
+                <p className="warn-banner">⚠ 语文原文与投影数字不一致：原文含
+                  {missing.join('、')}，投影里没有。语文原文可能已过期，
+                  请同步修改语文原文（或确认表达式写对了）后再发布。</p>
+              )}
+              {differs && (
+                <p className="hint">已发布版投影：{published.projection_zh}</p>
+              )}
+            </>);
+          })()}
           <p className="hint">输出：<code>{form.output?.writes || '—'}</code>
             {form.output?.hit_policy && <> · hit_policy <code>{form.output.hit_policy}</code></>}</p>
         </div>
@@ -239,7 +288,9 @@ function RuleEditor({ rule, published, ontology, mutate, notify, onDeleted }) {
       })}>＋ 添加绑定</button>
 
       <h4>试跑</h4>
-      <p className="hint">上下文 JSON（默认取规则自带 tests[0]，可改）。试跑走已发布版规则。</p>
+      <p className="hint">上下文 JSON（默认取规则自带 tests[0]，可改）。
+        试跑优先跑<strong>当前草稿</strong>（未保存改动也算），结果标注跑的是草稿版还是已发布版，
+        并附已发布版同上下文对照。</p>
       <textarea rows={4} className="mono" value={ctxText} onChange={(e) => setCtxText(e.target.value)} />
       <div className="btn-row">
         <button className="btn alt" onClick={tryRun}>试跑</button>

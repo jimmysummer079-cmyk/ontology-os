@@ -17,6 +17,7 @@ API 一览（前端与 tests 都走这组接口）：
   POST /api/rules/<id>/try            {context} 规则试跑
   POST /api/rules/validate            {expression} 残缺表达式诊断
   POST /api/rules/evaluate            {expression, contexts[]} 草稿表达式批量求值（样例同步）
+  POST /api/ask                       {question} 智能问数：规则解析+带出处回答
   GET  /api/workbench                 延期订单队列（标记 + derived 派生函数）
   POST /api/actions/<id>              {target_id, params, actor} 执行动作
   GET  /api/object-sets               对象集定义列表（保存的定义，非命中快照）
@@ -267,6 +268,11 @@ class Handler(BaseHTTPRequestHandler):
             body = self._body()
             if path == "/api/reset":
                 return self._json(STORE.reset())
+            if path == "/api/ask":
+                question = body.get("question", "")
+                if not isinstance(question, str) or len(question) > 500:
+                    raise ActionRejected("question 必须是字符串且不超过 500 字符")
+                return self._json(STORE.ask(question))
             if path == "/api/traverse":
                 tree = STORE.traverse(
                     body.get("type", ""), body.get("id", ""),
@@ -312,7 +318,26 @@ class Handler(BaseHTTPRequestHandler):
                                    "engine": rule_engine.ENGINE})
             if path.startswith("/api/rules/") and path.endswith("/try"):
                 rule_id = unquote(path.split("/")[3])
-                return self._json(STORE.try_rule(rule_id, body.get("context") or {}))
+                draft_rule = body.get("draft_rule")
+                if draft_rule is not None:
+                    # 带未保存草稿试跑 = 读未发布定义，与 evaluate 同口径要 config
+                    if not self.identity.can("config"):
+                        raise ActionRejected(
+                            "带草稿试跑需要 config 权限（viewer 只能试跑已发布版）")
+                    if (not isinstance(draft_rule, dict)
+                            or not isinstance(draft_rule.get("expression"), str)
+                            or len(draft_rule["expression"]) > 2000):
+                        raise ActionRejected(
+                            "draft_rule.expression 必须是字符串且不超过 2000 字符")
+                    draft_rule = {
+                        "expression": draft_rule["expression"],
+                        "prose_zh": str(draft_rule.get("prose_zh") or "")[:4000],
+                        "bindings": [b for b in draft_rule.get("bindings") or []
+                                     if isinstance(b, dict)
+                                     and b.get("alias") and b.get("label_zh")][:50],
+                    }
+                return self._json(STORE.try_rule(
+                    rule_id, body.get("context") or {}, draft_rule=draft_rule))
             if path.startswith("/api/actions/"):
                 action_id = unquote(path.split("/")[3])
                 # actor 以身份为准，请求体自报 actor 一律忽略（防伪造）
