@@ -4,8 +4,11 @@ Palantir 式**语义 + 动能**双半本体的可运行实现：对象/属性/�
 规则三联体/动作/审计（动能），配置面与用户面是同一套定义驱动的两面。
 内置供应链样例「供应商交付延期处置」，克隆下来一条命令就能打开、点、改、发布、看结果。
 
-> 状态：**完整 MVP**（2026-12-26，v0.2.0）。项目名、协议为占位默认
-> （ontology-os / Apache-2.0），待项目所有者拍板；尚未发布到 GitHub。样例数据全部虚构。
+> 状态：**完整 MVP 集成版**（2026-12-28）。在 v0.2.0 基线上集成：REST 鉴权与
+> MCP 网关、定义驱动动作引擎、发布校验、事务一致性、通用链接遍历、AI 起草
+> （手动/mock 通道）、物化规划器最小版，**122 个测试全过**。项目名、协议为占位
+> 默认（ontology-os / Apache-2.0），待项目所有者拍板。样例数据全部虚构。
+> 未含：改期防绕过/状态机/幂等（P0-5）、决策表、对象集、企业连接器、问数。
 > 架构设计见上级目录 `../architecture-design.md`（§13 样例交付、§14 路线图、§15 仓库结构）。
 
 ## 一条命令启动
@@ -33,7 +36,17 @@ python3 -m ontology_os serve
 ```
 
 没装则用内置受限安全求值器（白名单 AST，绝不 `eval` 任意代码）。样例规则只用
-两引擎共同子集，结果一致（27 个测试双引擎各跑一遍均全过，2026-12-26 实测）。
+两引擎共同子集，结果一致（基线 27 个测试双引擎各跑一遍均全过，2026-12-26 实测）。
+
+## 鉴权（默认演示模式）
+
+无令牌配置时仅回环地址可用明示演示身份本地运行（health 显示
+`auth: demo-loopback`），非回环无令牌拒绝启动。配置
+`ONTOLOGY_OS_TOKENS`/`ONTOLOGY_OS_TOKEN` 后按 token 校验
+read/action/config/publish/reset/audit 权限，actor 只取身份主体、
+请求体自报忽略，401/403 记 denied 审计。详见 `docs/rest-auth.md`；
+MCP 网关（只读工具 + 动作提议 + 审批，写不直改数据）见
+`docs/mcp-gateway.md`。
 
 ## 两面与联动
 
@@ -103,7 +116,8 @@ python3 -m ontology_os serve
 | `POST /api/rules/validate` `{expression}` | 表达式校验/诊断 |
 | `GET /api/workbench` | 延期队列（标记 + 风险分/齐套率） |
 | `POST /api/actions/<id>` `{target_id, params, actor}` | 执行催交/改期/升级（拒绝 422 + 规则说明） |
-| `GET /api/audit` | 审计日志 |
+| `POST /api/traverse` `{type,id,depth,...}` | 通用链接遍历（按链接定义） |
+| `GET /api/audit` | 审计日志（需 audit 权限；演示模式回环可用） |
 | `GET /api/draft` | 草稿定义（ontology + rules） |
 | `POST/PUT/DELETE /api/draft/object-types[/<id>]` | 草稿对象类型增改删（有链接引用拒绝删） |
 | `POST/DELETE /api/draft/link-types[/<id>]` | 草稿链接增删 |
@@ -133,7 +147,7 @@ ontology-os/
     rules.json      # 规则三联体 ×3（语文原文+表达式+字段绑定+自带真/假样例）
     seed.json       # 种子数据（虚构，含延期/冻结/未延期实例）
     walkthrough.md  # 逐步走查与预期结果
-  tests/            # unittest 27 个用例（零依赖）
+  tests/            # unittest 122 个用例（零依赖）
 ```
 
 定义文件用 JSON 而非 YAML：Python 标准库可直接解析、零依赖启动；字段命名与架构
@@ -145,12 +159,11 @@ ontology-os/
 make test        # 或 python3 -m unittest discover -s tests -v
 ```
 
-覆盖：三联体真/假样例、残缺/危险表达式诊断、改期超限/冻结被拒且写审计、合法
-动作改状态+审计、工作台标记、本体定义完整性、**持久化重启保留、草稿不影响运行时、
-发布后新规则生效、发布校验失败、回滚恢复、新对象类型+链接发布后进图谱、派生函数
-范围与单调性、q 搜索、全重置、HTTP 全流程**。2026-12-26 实测：内置引擎与
-zen-engine 2.1.8（venv）各跑一遍，均为 **27 tests OK**；服务冒烟（health/首页/
-JS 资源/workbench derived/改期拒绝与成功/重启持久化）通过。
+覆盖：基线三联体/动作/持久化/发布回滚/HTTP 全流程，外加 REST 鉴权与 MCP
+越权、定义驱动动作、发布校验（绑定/样例/edit_ops）、事务一致性（提交失败
+内存与库不分叉）、通用链接遍历、AI 起草、物化规划器。2026-12-28 集成实测：
+**122 tests OK**；服务冒烟（首页/health demo-loopback/对象/本体/遍历/催交
+动作/审计）通过。
 
 ## 与完整愿景的差距（诚实标注）
 
@@ -159,12 +172,13 @@ JS 资源/workbench derived/改期拒绝与成功/重启持久化）通过。
 | 前端 | React + Vite + React Flow 图谱编辑（拖拽/连线/编辑/发布） | 决策表编辑器、问数界面 |
 | 后端 | 标准库 http.server + SQLite 持久化、版本发布/回滚 | FastAPI/PG（接口不变时再换） |
 | 规则引擎 | zen-engine 可选嵌入；无 zen 时受限求值器 | ZEN 正式依赖 + 决策表 + 表达式→SQL 下推 |
-| 动作执行 | 内置三动作逻辑；草稿改动作定义只改展示/参数/提交条件引用，改期规则固定绑定 | 声明式 edits + submission_criteria 动态绑定 + 函数运行时 |
-| 对象详情 | 供应链链接硬编码遍历；新发布类型进图谱但详情无通用遍历 | 按链接定义通用遍历 |
-| AI 起草 | **未做**（规则手工录入，provenance 已标注） | 语文→表达式 AI 起草 + 审核队列（第二阶段） |
-| 物化规划器 | **未做**（派生函数实时计算） | 声明式物化/水位/聚合感知路由（第二阶段） |
+| 动作执行 | 按已发布定义执行：target_type 找目标、submission_criteria 逐条真查、edit_ops 声明式编辑（P0-2，见 docs/p0-2-runtime-alignment.md） | 函数运行时、对象集批量动作 |
+| 对象详情 | 通用链接遍历（方向/深度/环处理，`POST /api/traverse`，见 docs/generic-link-traversal.md） | 分页与列级过滤深化 |
+| AI 起草 | 手动/mock 通道最小版（`draft-rule` CLI，复用校验器与中文投影、provenance，见 docs/ai-drafting.md） | 真实 LLM 通道 + 审核队列 |
+| 物化规划器 | 最小版（对象粒度推荐、扇出规避、不可再聚合标记，见 docs/materialization-planner.md） | 增量水位刷新 + DuckDB/DWS 落地 |
 | 企业连接器 | **未做**（映射只声明、种子模拟；通知/webhook 只写审计） | 图库/DWS/ERP webhook 实测（第三阶段） |
-| 治理/其他 | 单草稿+发布/回滚，无分支评审 | 分支评审、权限三级+标记、问数、MCP 出口、SDK |
+| 鉴权/MCP | REST token 鉴权（角色/权限分离、denied 审计）+ MCP 网关最小版（只读/提议/审批） | OIDC/SSO、行列级权限、标记 |
+| 治理/其他 | 单草稿+发布/回滚，无分支评审；改期防绕过/状态机/幂等、决策表、对象集未做 | 分支评审、问数、SDK、多租户 |
 
 MVP 证明的是闭环本身：**同一套定义**驱动配置面图谱/三联体与用户面工作台/动作/
 审计，配置改完发布即生效，规则真的约束动作，状态重启不丢。接真实数据走连接器

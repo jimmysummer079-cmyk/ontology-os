@@ -30,6 +30,15 @@ def tighten_reschedule_rule(store, days=3):
                           "order.reschedule_days >= 0 and "
                           "order.status != 'frozen'")
     rule["prose_zh"] = f"采购订单改期不得超过 {days} 天，超过须采购经理批准；已冻结订单不得改期。"
+    # 发布校验会跑规则自带样例：收紧表达式时同步更新样例期望
+    rule["tests"] = [
+        {"expect": True,
+         "input": {"order": {"reschedule_days": days, "status": "open"}}},
+        {"expect": False,
+         "input": {"order": {"reschedule_days": days + 2, "status": "open"}}},
+        {"expect": False,
+         "input": {"order": {"reschedule_days": 1, "status": "frozen"}}},
+    ]
     store.update_draft_rule("reschedule_within_7d", rule)
 
 
@@ -131,7 +140,11 @@ class TestDraftPublishRollback(unittest.TestCase):
         self.store.add_draft_link_type({
             "id": "inventory_warehouse", "cardinality": "many_to_one",
             "from": {"type": "inventory", "api": "warehouse", "display": "仓库"},
-            "to": {"type": "warehouse", "api": "inventory", "display": "库存"}})
+            "to": {"type": "warehouse", "api": "inventory", "display": "库存"},
+            # 两侧无对方主键同名属性，显式声明连接键（发布校验要求）
+            "backing": {"kind": "foreign_key",
+                        "from_property": "warehouse",
+                        "to_property": "warehouse_code"}})
         # 发布前运行时图谱没有新类型
         self.assertNotIn("warehouse",
                          {o["id"] for o in self.store.graph()["object_types"]})

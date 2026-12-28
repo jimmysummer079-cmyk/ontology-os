@@ -7,8 +7,11 @@ export default function Actions({ ontology, rules, mutate, notify }) {
   return (
     <div>
       <p className="hint">
-        动作是用户面唯一的写入口：一切状态变更必经动作引擎，先过提交条件（submission_criteria 引用的规则），
-        再改状态、写审计。编辑进草稿，发布后生效。
+        动作是用户面唯一的写入口，运行时按已发布定义执行：先按 target_type 找目标对象，
+        再逐条真查提交条件（submission_criteria 引用的规则，全部通过才放行；任一不通过、
+        规则缺失或无法求值都会拒绝并写审计），然后按声明式 edit_ops 改状态、写审计。
+        没有提交条件的动作不做规则门禁，可直接执行（参数与 edit_ops 校验仍会拦截不合法输入）。
+        编辑进草稿，发布后生效。
       </p>
       <div className="action-grid">
         {actions.map((a) => (
@@ -24,7 +27,10 @@ export default function Actions({ ontology, rules, mutate, notify }) {
 function ActionCard({ action, ontology, rules, mutate, notify }) {
   const [form, setForm] = useState(() => clone(action));
   const [busy, setBusy] = useState(false);
-  const dirty = JSON.stringify(form) !== JSON.stringify(action);
+  const [editOpsText, setEditOpsText] = useState(
+    () => JSON.stringify(action.edit_ops || [], null, 2));
+  const dirty = JSON.stringify(form) !== JSON.stringify(action)
+    || editOpsText !== JSON.stringify(action.edit_ops || [], null, 2);
   const set = (patch) => setForm((f) => ({ ...f, ...patch }));
   const setParam = (i, patch) => setForm((f) => ({
     ...f, parameters: f.parameters.map((p, j) => (j === i ? { ...p, ...patch } : p)),
@@ -42,12 +48,21 @@ function ActionCard({ action, ontology, rules, mutate, notify }) {
 
   const save = async () => {
     if (!form.display_name?.trim()) { notify('动作显示名不能为空。', 'err'); return; }
+    let editOps;
+    try {
+      editOps = JSON.parse(editOpsText);
+      if (!Array.isArray(editOps) || !editOps.length) throw new Error('须为非空数组');
+    } catch (e) {
+      notify(`edit_ops 不是合法 JSON 数组：${e.message}`, 'err');
+      return;
+    }
+    const payload = { ...form, edit_ops: editOps };
     setBusy(true);
     const done = await mutate(
-      { method: 'PUT', path: `/api/draft/action-types/${encodeURIComponent(action.id)}`, body: { action_type: form } },
+      { method: 'PUT', path: `/api/draft/action-types/${encodeURIComponent(action.id)}`, body: { action_type: payload } },
       (draft) => {
         const i = draft.ontology.action_types.findIndex((a) => a.id === action.id);
-        if (i >= 0) draft.ontology.action_types[i] = clone(form);
+        if (i >= 0) draft.ontology.action_types[i] = clone(payload);
       },
       `动作「${form.display_name}」已保存到草稿`,
     );
@@ -69,8 +84,16 @@ function ActionCard({ action, ontology, rules, mutate, notify }) {
           </select>
         </Field>
       </div>
-      <Field label="状态变更 edits"><textarea rows={2} value={form.edits || ''}
-        onChange={(e) => set({ edits: e.target.value })} /></Field>
+      <Field label="状态变更说明 edits（人类可读，运行时执行的是下方 edit_ops）">
+        <textarea rows={2} value={form.edits || ''}
+          onChange={(e) => set({ edits: e.target.value })} /></Field>
+      <Field label="声明式编辑 edit_ops（JSON 数组，发布后按此执行）">
+        <textarea rows={6} className="mono" value={editOpsText}
+          onChange={(e) => setEditOpsText(e.target.value)} /></Field>
+      <p className="hint">每条 edit_op：op=set + property + value / value_from_param /
+        value_expr 之一，可带 when 条件与 min/max。property 必须属于 target_type
+        的属性，发布校验会拦截不匹配；改 target_type 后目标按新类型查找，
+        只读类型会被明确拒绝。</p>
       {form.note && <p className="hint">{form.note}</p>}
 
       <h4>参数 parameters</h4>
@@ -105,7 +128,7 @@ function ActionCard({ action, ontology, rules, mutate, notify }) {
       {criteria.filter((c) => !c.startsWith('rule:')).map((c) => (
         <p key={c} className="hint">其他条件：<code>{c}</code></p>
       ))}
-      {!criteria.length && <p className="hint">无提交条件：动作可直接执行（仍写审计）。</p>}
+      {!criteria.length && <p className="hint">无提交条件：不做规则门禁，动作可直接执行（仍写审计，参数与 edit_ops 校验照常）。勾选规则并发布后，运行时会逐条真查、不过就拒绝。</p>}
 
       <Field label="副作用 side_effects（每行一条）">
         <textarea rows={2} value={(form.side_effects || []).join('\n')}

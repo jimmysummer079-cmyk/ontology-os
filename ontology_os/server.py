@@ -10,6 +10,8 @@ API 一览（前端与 tests 都走这组接口）：
   GET  /api/ontology                  已发布本体图谱（对象/链接/动作/表/join）
   GET  /api/objects?type=&q=          对象列表（q 任一字段模糊搜索）
   GET  /api/objects/<type>/<id>       对象详情 + 关联对象（PO 附 derived）
+  POST /api/traverse                  {type,id,depth,limit,direction,format}
+                                      通用链接遍历（tree/flat，见 docs/）
   GET  /api/rules                     已发布规则三联体列表（含中文投影）
   POST /api/rules/<id>/try            {context} 规则试跑
   POST /api/rules/validate            {expression} 残缺表达式诊断
@@ -39,11 +41,36 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import rules as rule_engine
+from . import rules as rule_engine, traversal
+from .auth import (AuthDenied, demo_identity, is_loopback,
+                   registry_from_env, resolve_startup_auth)
 from .store import ActionRejected, NotFoundError, Store, ValidationError
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 STORE = Store()  # 导入时内存库；serve(db_path=...) 时换成文件库
+AUTH = registry_from_env()  # 统一 token 注册表（与 MCP 网关同口径）
+DEMO_MODE = not AUTH  # 无令牌配置：仅回环演示身份，serve() 非回环拒绝启动
+
+
+def required_permission(method, path):
+    """路由 -> 权限（None = 公开：静态页与最小健康检查）。"""
+    if path in ("/", "/index.html") or path.startswith("/static/"):
+        return None
+    if path == "/api/health":
+        return None
+    if path == "/api/audit":
+        return "audit"
+    if path == "/api/reset":
+        return "reset"
+    if path in ("/api/definitions/publish", "/api/definitions/rollback"):
+        return "publish"
+    if path.startswith("/api/draft"):
+        return "config"  # 草稿含未发布定义，读也要 config；viewer 只读已发布
+    if path.startswith("/api/actions/"):
+        return "action"
+    if path.startswith("/api/"):
+        return "read"
+    return None
 
 
 def _unwrap(body, key):
@@ -90,8 +117,31 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _dispatch(self, handler):
-        """统一错误映射：拒绝/校验 422、不存在 404、其余 500（都回 JSON）。"""
+    def _identity(self, permission):
+        """鉴权：actor 只从身份上下文取，永不信任请求体自报。"""
+        if permission is None:
+            return None
+        if DEMO_MODE:
+            # 纵深防御：演示身份再校验来源是回环，Handler 被挂到非回环也不生效
+            client = self.client_address[0] if self.client_address else ""
+            if not is_loopback(client):
+                raise AuthDenied("演示身份仅限回环访问", status=403)
+            return demo_identity()
+        header = self.headers.get("Authorization") or ""
+        token = header[7:] if header.lower().startswith("bearer ") else \
+            (self.headers.get("X-Ontology-Token") or "")
+        return AUTH.require(token, permission)
+
+    def _dispatch(self, handler, method="GET"):
+        """统一错误映射 + 鉴权：未授权 401/403 记 denied 审计。"""
+        path = urlparse(self.path).path
+        permission = required_permission(method, path)
+        try:
+            self.identity = self._identity(permission)
+        except AuthDenied as exc:
+            actor = exc.identity.subject if exc.identity else None
+            STORE.record_denied(actor, f"{method} {path}", path, str(exc))
+            return self._json({"ok": False, "error": str(exc)}, exc.status)
         try:
             return handler()
         except ActionRejected as exc:
@@ -103,6 +153,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": False, "error": str(exc)}, 404)
         except rule_engine.ExpressionError as exc:
             return self._json({"ok": False, "error": str(exc)}, 422)
+        except traversal.TraversalError as exc:
+            status = 404 if "对象不存在" in str(exc) else 422
+            return self._json({"ok": False, "error": str(exc)}, status)
         except Exception as exc:  # 兜底：给 JSON 错误而不是断连接
             return self._json({"error": str(exc)}, 500)
 
@@ -122,7 +175,7 @@ class Handler(BaseHTTPRequestHandler):
                     "ontology": STORE.ontology["name"],
                     "published_version_id": STORE.published_version_id,
                     "db": STORE.db_kind, "db_kind": STORE.db_kind,
-                    "db_path": STORE.db_path})
+                    "auth": "demo-loopback" if DEMO_MODE else "token"})
             if path == "/api/ontology":
                 return self._json(STORE.graph())
             if path == "/api/objects":
@@ -151,7 +204,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(STORE.draft_view())
             return self._json({"error": f"not found: {path}"}, 404)
 
-        return self._dispatch(route)
+        return self._dispatch(route, "GET")
 
     def do_POST(self):
         path = urlparse(self.path).path
@@ -160,6 +213,16 @@ class Handler(BaseHTTPRequestHandler):
             body = self._body()
             if path == "/api/reset":
                 return self._json(STORE.reset())
+            if path == "/api/traverse":
+                tree = STORE.traverse(
+                    body.get("type", ""), body.get("id", ""),
+                    depth=body.get("depth", 1), limit=body.get("limit", 50),
+                    direction=body.get("direction", "both"))
+                if body.get("format") == "flat":
+                    return self._json({"rows": traversal.flatten(tree),
+                                       "diagnostics": tree["diagnostics"],
+                                       "truncated": tree["truncated"]})
+                return self._json(tree)
             if path == "/api/rules/validate":
                 return self._json(rule_engine.validate(body.get("expression", "")))
             if path.startswith("/api/rules/") and path.endswith("/try"):
@@ -167,9 +230,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(STORE.try_rule(rule_id, body.get("context") or {}))
             if path.startswith("/api/actions/"):
                 action_id = unquote(path.split("/")[3])
+                # actor 以身份为准，请求体自报 actor 一律忽略（防伪造）
                 result = STORE.apply_action(action_id, body.get("target_id", ""),
                                             body.get("params") or {},
-                                            body.get("actor") or "demo-user")
+                                            self.identity.subject)
                 return self._json(result)
             if path == "/api/draft/object-types":
                 return self._json(STORE.add_draft_object_type(
@@ -185,7 +249,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(STORE.rollback(body.get("version_id")))
             return self._json({"error": f"not found: {path}"}, 404)
 
-        return self._dispatch(route)
+        return self._dispatch(route, "POST")
 
     def do_PUT(self):
         path = urlparse(self.path).path
@@ -206,7 +270,7 @@ class Handler(BaseHTTPRequestHandler):
                         item_id, _unwrap(body, "action_type")))
             return self._json({"error": f"not found: {path}"}, 404)
 
-        return self._dispatch(route)
+        return self._dispatch(route, "PUT")
 
     def do_DELETE(self):
         path = urlparse(self.path).path
@@ -223,19 +287,21 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(STORE.delete_draft_rule(item_id))
             return self._json({"error": f"not found: {path}"}, 404)
 
-        return self._dispatch(route)
+        return self._dispatch(route, "DELETE")
 
 
 def serve(host="127.0.0.1", port=8765, db_path=None):
-    global STORE
+    global STORE, AUTH, DEMO_MODE
+    AUTH, DEMO_MODE = resolve_startup_auth(host, AUTH)
     if db_path is not None:
         STORE.close()
         STORE = Store(db_path)
     server = ThreadingHTTPServer((host, port), Handler)
     print(f"ontology-os MVP 已启动：http://{host}:{port}/"
           f"（规则引擎：{rule_engine.ENGINE}，已发布定义 "
-          f"v{STORE.published_version_id}，DB：{STORE.db_kind} {STORE.db_path}，"
-          "Ctrl+C 停止）")
+          f"v{STORE.published_version_id}，DB：{STORE.db_kind}，"
+          + ("鉴权：回环演示身份（无令牌配置）" if DEMO_MODE else "鉴权：token")
+          + "，Ctrl+C 停止）")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

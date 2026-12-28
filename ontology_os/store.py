@@ -4,7 +4,8 @@
   seed.json 种子数据（虚构的供应商/物料/采购订单…）
     -> ontology.json 本体定义（对象/属性/链接 + 对象↔表/字段映射）
     -> rules.json 规则三联体（语文原文 + 表达式 + 字段绑定）
-    -> 本模块动作引擎：催交/改期/升级，改期先过规则、超限拒绝
+    -> 本模块动作引擎：按已发布动作定义执行（target_type 找目标、
+       submission_criteria 逐条真查、edit_ops 声明式编辑，见 apply_action）
     -> edits + 审计：动作改了什么落 edits 表，每次动作（成功或拒绝）
        都写 audit 表，谁/何时/改了什么/依据哪条规则
 
@@ -18,14 +19,16 @@
 这是对架构选型的有意偏离——克隆一条命令启动优先，zen-engine 仍可选。
 """
 
+import contextlib
 import copy
 import json
 import threading
 from datetime import date
 from pathlib import Path
 
-from . import functions, rules as rule_engine
+from . import functions, rules as rule_engine, traversal
 from .db import Database, now_iso
+from .validation import validate_definitions
 
 EXAMPLE_DIR = Path(__file__).resolve().parent.parent / "examples" / "supply-chain"
 
@@ -96,9 +99,8 @@ class Store:
         """全重置（演示可重复）：定义回 v1 样例、清历史版本，
         对象/allocations/审计/edits 回种子。"""
         with self._lock:
-            self.db.wipe()
-            self.db.seed(_load("ontology.json"), _load("rules.json")["rules"],
-                         _load("seed.json"))
+            self.db.reset(_load("ontology.json"),
+                          _load("rules.json")["rules"], _load("seed.json"))
             self._reload()
             return {"ok": True, "published_version_id": self.published_version_id,
                     "message": "已全重置：定义回 v1 样例并清空历史版本，"
@@ -172,36 +174,46 @@ class Store:
         return {"delay_risk_score": risk["score"], "risk_factors": risk["factors"],
                 "kit_rate": kit["rate"], "kit_breakdown": kit["breakdown"]}
 
+    def _join_tables(self):
+        """中间表数据：现有 allocations 对应 erp_demand_allocation。
+
+        泛化方向（docs/generic-link-traversal.md §3）：任意中间表以
+        {表名: [行...]} 供给遍历；种子/持久化泛化前先映射这一张。
+        """
+        return {"erp_demand_allocation": self.allocations}
+
+    def traverse(self, type_id, pk_value, **kwargs):
+        """通用链接遍历入口（阶段 1）：按已发布定义 links 遍历关联。
+
+        kwargs 见 traversal.traverse（depth/limit/direction/link_ids/
+        row_filter/column_filter）。起点不存在抛 traversal.TraversalError。
+        """
+        with self._lock:
+            return traversal.traverse(
+                self.ontology, self.objects, self._join_tables(),
+                type_id, pk_value, **kwargs)
+
     def object_detail(self, type_id, pk_value):
-        """对象详情 + 沿链接能看到的关联对象（用户面“看关系”）。"""
+        """对象详情 + 沿链接能看到的关联对象（用户面“看关系”）。
+
+        linked 由深度 1 通用遍历生成（键为链接 api 名）；采购订单的
+        inventory 是经物料的二跳快捷关联，保留为兼容键，前端改走
+        depth=2 遍历后移除（见 docs/generic-link-traversal.md §6）。
+        """
         with self._lock:
             obj = self.get_object(type_id, pk_value)
             if obj is None:
                 return None
+            tree = self.traverse(type_id, pk_value, depth=1)
             linked = {}
+            for api, group in tree["links"].items():
+                linked[api] = [item["object"] for item in group["items"]
+                               if not item.get("ref")]
             if type_id == "purchase_order":
-                linked["supplier"] = self._find("supplier", "supplier_code",
-                                                obj["supplier_code"])
-                linked["material"] = self._find("material", "material_code",
-                                                obj["material_code"])
-                linked["receipts"] = self._find("receipt", "po_no", obj["po_no"])
-                linked["inventory"] = self._find("inventory", "material_code",
-                                                 obj["material_code"])
-                so_nos = [a["so_no"] for a in self.allocations
-                          if a["po_no"] == obj["po_no"]]
-                linked["customer_orders"] = [
-                    o for o in self.objects.get("customer_order", [])
-                    if o["so_no"] in so_nos]
-            elif type_id == "supplier":
-                linked["purchase_orders"] = self._find(
-                    "purchase_order", "supplier_code", obj["supplier_code"])
-            elif type_id == "material":
-                linked["inventory"] = self._find("inventory", "material_code",
-                                                 obj["material_code"])
-                linked["purchase_orders"] = self._find(
-                    "purchase_order", "material_code", obj["material_code"])
+                linked["inventory"] = copy.deepcopy(self._find(
+                    "inventory", "material_code", obj.get("material_code")))
             detail = {"object_type": type_id, "object": copy.deepcopy(obj),
-                      "linked": copy.deepcopy(linked)}
+                      "linked": linked}
             if type_id == "purchase_order":
                 detail["derived"] = self._derived_for_po(obj)
             return detail
@@ -288,6 +300,18 @@ class Store:
     def _save_draft(self):
         self.db.save_draft(self._draft_ontology, self._draft_rules)
 
+    @contextlib.contextmanager
+    def _draft_guard(self):
+        """草稿编辑事务边界（P0-4）：块内改内存草稿并 _save_draft；
+        任一步抛错恢复编辑前快照，内存与库不分叉。"""
+        snapshot = (copy.deepcopy(self._draft_ontology),
+                    copy.deepcopy(self._draft_rules))
+        try:
+            yield
+        except Exception:
+            self._draft_ontology, self._draft_rules = snapshot
+            raise
+
     @staticmethod
     def _normalize_object_type(ot):
         """补齐最小字段：前端新建对象类型时可只给 id/display_name/primary_key，
@@ -302,7 +326,11 @@ class Store:
         ot.setdefault("description", "")
         ot.setdefault("properties", [])
         ot.setdefault("readonly", False)
+        if not isinstance(ot.get("properties"), list):
+            raise ValidationError("object_type.properties 必须是数组")
         backing = ot.setdefault("backing", {})
+        if not isinstance(backing, dict):
+            raise ValidationError("object_type.backing 必须是对象")
         backing.setdefault("tables", [])
         backing.setdefault("joins", [])
         backing.setdefault("conflict_policy", "user_edits_win")
@@ -313,8 +341,11 @@ class Store:
         if not isinstance(link, dict) or not link.get("id"):
             raise ValidationError("link_type 必须包含 id")
         for side in ("from", "to"):
-            if not (link.get(side) or {}).get("type"):
+            spec = link.get(side)
+            if not isinstance(spec, dict) or not spec.get("type"):
                 raise ValidationError(f"link_type.{side}.type 不能为空")
+        if "backing" in link and not isinstance(link["backing"], dict):
+            raise ValidationError("link_type.backing 必须是对象")
         link = copy.deepcopy(link)
         link.setdefault("cardinality", "many_to_one")
         link.setdefault("backing", {"kind": "foreign_key"})
@@ -332,12 +363,14 @@ class Store:
         rule.setdefault("prose_zh", "")
         rule.setdefault("expression", "")
         rule.setdefault("bindings", [])
+        if not isinstance(rule["bindings"], list):
+            raise ValidationError("rule.bindings 必须是数组")
         rule.setdefault("kind", "validation")
         rule.setdefault("status", "draft")
         return rule
 
     def add_draft_object_type(self, object_type):
-        with self._lock:
+        with self._lock, self._draft_guard():
             ot = self._normalize_object_type(object_type)
             if any(o["id"] == ot["id"] for o in self._draft_ontology["object_types"]):
                 raise ValidationError(f"对象类型 id 重复：{ot['id']}")
@@ -347,7 +380,7 @@ class Store:
                     "draft_dirty": self.draft_dirty()}
 
     def update_draft_object_type(self, type_id, object_type):
-        with self._lock:
+        with self._lock, self._draft_guard():
             ots = self._draft_ontology["object_types"]
             idx = next((i for i, o in enumerate(ots) if o["id"] == type_id), None)
             if idx is None:
@@ -359,7 +392,7 @@ class Store:
                     "draft_dirty": self.draft_dirty()}
 
     def delete_draft_object_type(self, type_id):
-        with self._lock:
+        with self._lock, self._draft_guard():
             ots = self._draft_ontology["object_types"]
             if not any(o["id"] == type_id for o in ots):
                 raise NotFoundError(f"草稿中对象类型不存在：{type_id}")
@@ -377,7 +410,7 @@ class Store:
                     "draft_dirty": self.draft_dirty()}
 
     def add_draft_link_type(self, link_type):
-        with self._lock:
+        with self._lock, self._draft_guard():
             link = self._normalize_link_type(link_type)
             if any(l["id"] == link["id"] for l in self._draft_ontology["link_types"]):
                 raise ValidationError(f"链接类型 id 重复：{link['id']}")
@@ -387,7 +420,7 @@ class Store:
                     "draft_dirty": self.draft_dirty()}
 
     def delete_draft_link_type(self, link_id):
-        with self._lock:
+        with self._lock, self._draft_guard():
             links = self._draft_ontology["link_types"]
             if not any(l["id"] == link_id for l in links):
                 raise NotFoundError(f"草稿中链接类型不存在：{link_id}")
@@ -398,7 +431,7 @@ class Store:
                     "draft_dirty": self.draft_dirty()}
 
     def add_draft_rule(self, rule):
-        with self._lock:
+        with self._lock, self._draft_guard():
             rule = self._normalize_rule(rule)
             if any(r["id"] == rule["id"] for r in self._draft_rules):
                 raise ValidationError(f"规则 id 重复：{rule['id']}")
@@ -408,7 +441,7 @@ class Store:
                     "draft_dirty": self.draft_dirty()}
 
     def update_draft_rule(self, rule_id, rule):
-        with self._lock:
+        with self._lock, self._draft_guard():
             idx = next((i for i, r in enumerate(self._draft_rules)
                         if r["id"] == rule_id), None)
             if idx is None:
@@ -420,7 +453,7 @@ class Store:
                     "draft_dirty": self.draft_dirty()}
 
     def delete_draft_rule(self, rule_id):
-        with self._lock:
+        with self._lock, self._draft_guard():
             if not any(r["id"] == rule_id for r in self._draft_rules):
                 raise NotFoundError(f"草稿中规则不存在：{rule_id}")
             self._draft_rules = [r for r in self._draft_rules if r["id"] != rule_id]
@@ -429,13 +462,14 @@ class Store:
                     "draft_dirty": self.draft_dirty()}
 
     def update_draft_action_type(self, action_id, action_type):
-        """只改草稿里的动作定义（展示/参数/提交条件引用）。
+        """只改草稿里的动作定义（展示/target_type/参数/提交条件/edit_ops）。
 
-        注意：执行逻辑仍是内置三动作（催交/改期/升级，见 apply_action），
-        改定义不会生成新执行逻辑；submission_criteria 引用的规则在发布时
-        校验存在，改期动作实际执行的仍是 reschedule_within_7d 规则。
+        发布后运行时按定义执行（见 apply_action）：改 target_type 就按
+        新类型找目标，submission_criteria 引用的规则逐条真查，edit_ops
+        声明式编辑按定义落地；发布校验会拦截引用不存在、edit_ops 属性
+        不属于目标类型等不一致（见 validate_draft）。
         """
-        with self._lock:
+        with self._lock, self._draft_guard():
             actions = self._draft_ontology["action_types"]
             idx = next((i for i, a in enumerate(actions) if a["id"] == action_id),
                        None)
@@ -453,45 +487,16 @@ class Store:
     # ---------------------------------------------------------- 发布/回滚
     def validate_draft(self):
         """发布前校验，返回错误清单（空 = 可发布）。草稿期允许暂时不一致，
-        发布这一关把住：链接两端类型存在、规则表达式合法、id 唯一、
-        动作提交条件引用的规则与目标类型存在。"""
-        errors = []
-        ontology, rules = self._draft_ontology, self._draft_rules
-        type_ids = [o.get("id") for o in ontology.get("object_types", [])]
-        for tid in sorted({t for t in type_ids if type_ids.count(t) > 1}):
-            errors.append(f"对象类型 id 重复：{tid}")
-        if any(not t for t in type_ids):
-            errors.append("存在缺少 id 的对象类型")
-        type_set = set(type_ids)
-        link_ids = [l.get("id") for l in ontology.get("link_types", [])]
-        for lid in sorted({l for l in link_ids if link_ids.count(l) > 1}):
-            errors.append(f"链接类型 id 重复：{lid}")
-        for link in ontology.get("link_types", []):
-            for side in ("from", "to"):
-                ref = (link.get(side) or {}).get("type")
-                if ref not in type_set:
-                    errors.append(
-                        f"链接 {link.get('id')} 的 {side} 端引用了不存在的"
-                        f"对象类型：{ref}")
-        rule_ids = [r.get("id") for r in rules]
-        for rid in sorted({r for r in rule_ids if rule_ids.count(r) > 1}):
-            errors.append(f"规则 id 重复：{rid}")
-        for rule in rules:
-            diag = rule_engine.validate(rule.get("expression", ""))
-            if not diag["ok"]:
-                errors.append(f"规则 {rule.get('id')} 表达式不合法："
-                              + "；".join(diag["errors"]))
-        rule_set = set(rule_ids)
-        for action in ontology.get("action_types", []):
-            if action.get("target_type") not in type_set:
-                errors.append(f"动作 {action.get('id')} 的目标类型不存在："
-                              f"{action.get('target_type')}")
-            for criteria in action.get("submission_criteria", []):
-                ref = str(criteria)
-                ref_id = ref[len("rule:"):] if ref.startswith("rule:") else ref
-                if ref_id not in rule_set:
-                    errors.append(f"动作 {action.get('id')} 的提交条件引用了"
-                                  f"不存在的规则：{criteria}")
+        发布这一关把住结构模式、语义对齐与规则自带样例
+        （见 ontology_os/validation.py），并校验动作 edit_ops 结构合法
+        且属性属于目标类型（P0-2）。"""
+        errors = validate_definitions(self._draft_ontology,
+                                      self._draft_rules)
+        for action in self._draft_ontology.get("action_types", []):
+            type_def = next(
+                (o for o in self._draft_ontology.get("object_types", [])
+                 if o.get("id") == action.get("target_type")), None)
+            errors.extend(self._edit_ops_errors(action, type_def))
         return errors
 
     def publish(self, note=""):
@@ -528,6 +533,43 @@ class Store:
                                "（数据 edits/审计不回滚）"}
 
     # ---------------------------------------------------------- 动作引擎
+    # 定义驱动（P0-2）：动作定义（已发布版）声明 target_type / parameters /
+    # submission_criteria / edit_ops，运行时按定义执行，不再硬编码三动作：
+    #   target_type 决定去哪类对象里按主键找目标（只读类型明确拦截）；
+    #   submission_criteria 逐条按规则 bindings 动态组装上下文真查，
+    #     任一为假/规则缺失/无法求值都拒绝（fail-closed）并写审计；
+    #   edit_ops 是声明式编辑集（set + value/value_from_param/value_expr，
+    #     可带 when 条件与 min/max 钳制），value_expr 走受限规则求值器。
+    # edits 字段保留为人类可读说明；旧版本定义没有 edit_ops 时，仅对内置
+    # 三动作使用与种子定义等价的兼容默认（_LEGACY_EDIT_OPS），未知动作
+    # 缺 edit_ops 直接拒绝，绝不静默套用采购订单逻辑。
+    _LEGACY_EDIT_OPS = {
+        "expedite_po": [
+            {"op": "set", "property": "expedite_count",
+             "value_expr": "target.expedite_count + 1"},
+            {"op": "set", "property": "status", "value": "expediting",
+             "when": {"property": "status",
+                      "not_in": ["escalated", "rescheduled"]}},
+        ],
+        "reschedule_po": [
+            {"op": "set", "property": "promise_date",
+             "value_from_param": "new_date"},
+            {"op": "set", "property": "status", "value": "rescheduled"},
+            {"op": "set", "property": "delay_days",
+             "value_expr": "target.delay_days - params.reschedule_days",
+             "min": 0},
+        ],
+        "escalate_po": [
+            {"op": "set", "property": "status", "value": "escalated"},
+        ],
+    }
+
+    def action_type(self, action_id):
+        for a in self.ontology.get("action_types", []):
+            if a["id"] == action_id:
+                return a
+        return None
+
     def _write_audit(self, action_id, target_id, actor, outcome, changes,
                      rule_ref=None, message=""):
         at = now_iso()
@@ -540,118 +582,368 @@ class Store:
         self.audit.append(entry)
         return entry
 
-    def _commit_action(self, action_id, po, actor, changes, rule_ref, message):
+    def record_denied(self, actor, action_id, target_id, message):
+        """鉴权拒绝留痕（outcome=denied，与业务 rejected 分开）。"""
+        with self._lock:
+            return self._write_audit(action_id, target_id,
+                                     actor or "anonymous",
+                                     "denied", {}, message=message)
+
+    def _commit_action(self, action_id, target_type, target, actor, changes,
+                       rule_ref, message):
         """成功动作三件套同事务落库：对象变更 + edits + audit。"""
         at = now_iso()
-        pk_field = self.object_type("purchase_order")["primary_key"]
+        pk_field = self.object_type(target_type)["primary_key"]
+        target_id = target[pk_field]
         with self.db.conn:
-            self.db.upsert_object("purchase_order", po[pk_field], po)
-            edit_id = self.db.insert_edit(at, action_id, po["po_no"], actor,
+            self.db.upsert_object(target_type, target_id, target)
+            edit_id = self.db.insert_edit(at, action_id, target_id, actor,
                                           changes, rule_ref)
-            seq = self.db.insert_audit(at, actor, action_id, po["po_no"],
+            seq = self.db.insert_audit(at, actor, action_id, target_id,
                                        "applied", changes, rule_ref, message)
+        # 事务已提交：此时才把动作副本换入内存（P0-4，失败时内存保持旧值）
+        objs = self.objects.get(target_type, [])
+        for i, old in enumerate(objs):
+            if str(old.get(pk_field)) == str(target_id):
+                objs[i] = target
+                break
         self.edits.append({"id": edit_id, "at": at, "action": action_id,
-                           "target": po["po_no"], "actor": actor,
+                           "target": target_id, "actor": actor,
                            "changes": changes, "rule_ref": rule_ref})
         entry = {"seq": seq, "at": at, "actor": actor, "action": action_id,
-                 "target": po["po_no"], "outcome": "applied", "changes": changes,
+                 "target": target_id, "outcome": "applied", "changes": changes,
                  "rule_ref": rule_ref, "message": message}
         self.audit.append(entry)
         return entry
 
-    def apply_action(self, action_id, target_id, params=None, actor="demo-user"):
-        """唯一写入口：参数校验 -> 规则（提交条件）-> 改状态 -> edits+审计。
+    # -------------------------------------------------- edit_ops 校验/执行
+    @staticmethod
+    def _edit_ops_errors(action, target_type_def):
+        """edit_ops 结构校验，返回错误清单（发布校验与运行时共用）。"""
+        ops = action.get("edit_ops")
+        if ops is None:
+            if action.get("id") in Store._LEGACY_EDIT_OPS:
+                return []  # 旧版本定义：运行时用兼容默认
+            return [f"动作 {action.get('id')} 缺少声明式 edit_ops，"
+                    "运行时无法按定义执行"]
+        if not isinstance(ops, list) or not ops:
+            return [f"动作 {action.get('id')} 的 edit_ops 必须是非空列表"]
+        props = {p["id"] for p in (target_type_def or {}).get("properties", [])}
+        errors = []
+        for i, op in enumerate(ops):
+            where = f"动作 {action.get('id')} edit_ops[{i}]"
+            if not isinstance(op, dict) or op.get("op") != "set":
+                errors.append(f"{where} 只支持 op=set")
+                continue
+            prop = op.get("property")
+            if not prop:
+                errors.append(f"{where} 缺少 property")
+            elif props and prop not in props:
+                errors.append(
+                    f"{where} 的 property {prop} 不属于目标类型 "
+                    f"{action.get('target_type')} 的属性")
+            sources = [k for k in ("value", "value_from_param", "value_expr")
+                       if k in op]
+            if len(sources) != 1:
+                errors.append(f"{where} 必须且只能给 value / "
+                              "value_from_param / value_expr 之一")
+            if "value_expr" in op:
+                diag = rule_engine.validate(op["value_expr"])
+                if not diag["ok"]:
+                    errors.append(f"{where} value_expr 不合法："
+                                  + "；".join(diag["errors"]))
+            when = op.get("when")
+            if when is not None:
+                if not isinstance(when, dict) or not when.get("property"):
+                    errors.append(f"{where} when 必须含 property")
+                elif sum(k in when for k in
+                         ("in", "not_in", "equals", "not_equals")) != 1:
+                    errors.append(f"{where} when 必须且只能给 in / not_in / "
+                                  "equals / not_equals 之一")
+            for bound in ("min", "max"):
+                if bound in op and not isinstance(op[bound], (int, float)):
+                    errors.append(f"{where} {bound} 必须是数字")
+        return errors
 
-        拒绝也写审计（outcome=rejected、不写 edits），让用户面能看到
-        “为什么没改成”。执行逻辑是内置三动作；动作定义（草稿可改展示/
-        参数/提交条件引用）不生成执行逻辑。
+    def _edit_ops_for(self, action):
+        ops = action.get("edit_ops")
+        if ops is None:
+            ops = self._LEGACY_EDIT_OPS.get(action["id"])
+            if ops is None:
+                raise ActionRejected(
+                    f"动作 {action['id']} 的已发布定义缺少声明式 edit_ops，"
+                    "拒绝执行（请补齐 edit_ops 后重新发布）")
+        errors = self._edit_ops_errors(
+            action, self.object_type(action.get("target_type")))
+        if errors:
+            raise ActionRejected("动作定义 edit_ops 不合法，拒绝执行："
+                                 + "；".join(errors))
+        return ops
+
+    # -------------------------------------------------- 参数/上下文组装
+    @staticmethod
+    def _validate_params(action, params):
+        """按定义校验参数（必填/类型），返回含推导值的 params 上下文。
+
+        推导：给了 new_date 且目标有 promise_date 时算 reschedule_days
+        （改期规则 order.reschedule_days 的来源）；其余参数原样透传。
         """
+        ctx = dict(params)
+        for spec in action.get("parameters", []):
+            pid, ptype = spec.get("id"), spec.get("type", "string")
+            value = params.get(pid)
+            if value is None or value == "":
+                if spec.get("required"):
+                    raise ActionRejected(
+                        f"动作「{action.get('display_name', action['id'])}」"
+                        f"必须提供参数 {pid}（{ptype}）。")
+                continue
+            if ptype == "date":
+                try:
+                    date.fromisoformat(str(value))
+                except ValueError as exc:
+                    raise ActionRejected(
+                        f"参数 {pid} 日期格式应为 YYYY-MM-DD：{exc}") from exc
+            elif ptype == "integer" and not isinstance(value, int):
+                raise ActionRejected(f"参数 {pid} 必须是整数：{value!r}")
+            elif ptype == "number" and not isinstance(value, (int, float)):
+                raise ActionRejected(f"参数 {pid} 必须是数字：{value!r}")
+            elif ptype == "boolean" and not isinstance(value, bool):
+                raise ActionRejected(f"参数 {pid} 必须是布尔值：{value!r}")
+        return ctx
+
+    def _linked_object(self, target, object_type):
+        """为规则绑定找关联对象（最小版）：同名字段值相等即视为关联，
+        命中字段最多者胜、并列取首个；找不到返回 None（求值时 fail-closed）。
+        例：采购订单.supplier_code == 供应商.supplier_code。"""
+        best, best_score = None, 0
+        for cand in self.objects.get(object_type, []):
+            score = sum(1 for k, v in target.items()
+                        if v is not None and cand.get(k) == v)
+            if score > best_score:
+                best, best_score = cand, score
+        return best
+
+    def _rule_context(self, action, target, params_ctx, rule):
+        """按规则 bindings 动态组装求值上下文：别名根 -> 对象。
+
+        绑定 object_type == 动作 target_type 的别名指向目标对象（附推导
+        字段 reschedule_days）；其他类型按同名字段关联查找。另固定提供
+        target / <target_type> / params 三个根，供 edit_ops value_expr 用。
+        """
+        target_ctx = dict(target)
+        if "reschedule_days" in params_ctx:
+            target_ctx["reschedule_days"] = params_ctx["reschedule_days"]
+        context = {"target": target_ctx,
+                   action["target_type"]: target_ctx,
+                   "params": params_ctx}
+        for binding in (rule or {}).get("bindings", []):
+            alias = binding.get("alias", "")
+            root = alias.split(".")[0] if alias else ""
+            if not root or root in context:
+                continue
+            otype = binding.get("object_type")
+            if otype == action["target_type"]:
+                context[root] = target_ctx
+            elif otype:
+                linked = self._linked_object(target, otype)
+                if linked is not None:
+                    context[root] = dict(linked)
+        return context
+
+    def _check_submission_criteria(self, action, target, params_ctx):
+        """逐条真查 submission_criteria：全部为真才放行。
+
+        规则缺失、表达式无法求值（缺字段/缺关联对象）、结果为假，
+        一律拒绝并带 rule_id/prose/投影/上下文详情（fail-closed，
+        不静默放行）。返回 [{rule_id, ok}] 供结果与审计引用。
+        """
+        results = []
+        for criteria in action.get("submission_criteria", []):
+            ref = str(criteria)
+            rule_id = ref[len("rule:"):] if ref.startswith("rule:") else ref
+            rule = self.rule(rule_id)
+            if rule is None:
+                raise ActionRejected(
+                    f"动作「{action.get('display_name', action['id'])}」的"
+                    f"提交条件引用的规则 {rule_id} 不在已发布定义中，"
+                    "拒绝执行（请在配置面恢复规则并发布）。",
+                    detail={"rule_id": rule_id})
+            context = self._rule_context(action, target, params_ctx, rule)
+            try:
+                allowed = bool(rule_engine.evaluate(rule["expression"], context))
+            except rule_engine.ExpressionError as exc:
+                raise ActionRejected(
+                    f"提交条件规则 {rule_id} 无法求值，拒绝执行：{exc}",
+                    detail={"rule_id": rule_id, "prose_zh": rule.get("prose_zh"),
+                            "expression": rule["expression"],
+                            "projection_zh": rule_engine.chinese_projection(rule),
+                            "context": context}) from exc
+            results.append({"rule_id": rule_id, "ok": allowed})
+            if not allowed:
+                extra = ""
+                if "reschedule_days" in params_ctx:
+                    extra = (f"（本次改期 {params_ctx['reschedule_days']} 天，"
+                             f"订单状态 {target.get('status')}）")
+                raise ActionRejected(
+                    f"动作被提交条件规则拒绝：{rule.get('prose_zh', rule_id)}"
+                    + extra,
+                    detail={"rule_id": rule_id, "prose_zh": rule.get("prose_zh"),
+                            "expression": rule["expression"],
+                            "projection_zh": rule_engine.chinese_projection(rule),
+                            "context": context})
+        return results
+
+    @staticmethod
+    def _when_matches(when, obj):
+        if not when:
+            return True
+        value = obj.get(when["property"])
+        if "in" in when:
+            return value in when["in"]
+        if "not_in" in when:
+            return value not in when["not_in"]
+        if "equals" in when:
+            return value == when["equals"]
+        return value != when["not_equals"]
+
+    def _apply_edit_ops(self, action, target, params_ctx):
+        """在副本上顺序执行 edit_ops，成功后才写回目标（拒绝不留半成品）。
+        返回字段级 changes {property: {from, to}}（含 when 未命中时
+        from==to 的触及字段，与旧三动作审计形状一致）。"""
+        ops = self._edit_ops_for(action)
+        context = self._rule_context(action, target, params_ctx, None)
+        working = dict(target)
+        before = {}
+        for op in ops:
+            prop = op["property"]
+            before.setdefault(prop, target.get(prop))
+            if not self._when_matches(op.get("when"), working):
+                continue
+            if "value" in op:
+                value = copy.deepcopy(op["value"])
+            elif "value_from_param" in op:
+                pname = op["value_from_param"]
+                if pname not in params_ctx:
+                    raise ActionRejected(
+                        f"edit_ops 引用的参数 {pname} 未提供，拒绝执行")
+                value = params_ctx[pname]
+            else:
+                context["target"] = dict(working)
+                context[action["target_type"]] = context["target"]
+                try:
+                    value = rule_engine.evaluate(op["value_expr"], context)
+                except rule_engine.ExpressionError as exc:
+                    raise ActionRejected(
+                        f"edit_ops value_expr 无法求值，拒绝执行：{exc}"
+                    ) from exc
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                if "min" in op:
+                    value = max(op["min"], value)
+                if "max" in op:
+                    value = min(op["max"], value)
+                if isinstance(value, float) and value.is_integer():
+                    value = int(value)
+            working[prop] = value
+        changes = {k: {"from": before[k], "to": working.get(k)}
+                   for k in before}
+        target.update(working)
+        return changes
+
+    def apply_action(self, action_id, target_id, params=None, actor="demo-user"):
+        """唯一写入口，按已发布动作定义执行：
+        查定义 -> 按 target_type 找目标（只读拦截）-> 参数校验 ->
+        submission_criteria 逐条真查 -> edit_ops 声明式编辑 ->
+        edits+审计。拒绝也写审计（outcome=rejected、不写 edits）。"""
         with self._lock:
             params = params or {}
-            po = self.get_object("purchase_order", target_id)
-            if po is None:
-                raise ActionRejected(f"采购订单不存在：{target_id}")
-            handler = {"expedite_po": self._expedite,
-                       "reschedule_po": self._reschedule,
-                       "escalate_po": self._escalate}.get(action_id)
-            if handler is None:
-                raise ActionRejected(f"动作不存在：{action_id}")
             try:
-                return handler(po, params, actor)
+                action = self.action_type(action_id)
+                if action is None:
+                    raise ActionRejected(f"动作不存在：{action_id}")
+                target_type = action.get("target_type")
+                type_def = self.object_type(target_type)
+                if type_def is None:
+                    raise ActionRejected(
+                        f"动作 {action_id} 的 target_type 不存在："
+                        f"{target_type}，拒绝执行（请修正定义并重新发布）")
+                if type_def.get("readonly"):
+                    raise ActionRejected(
+                        f"动作 {action_id} 的目标类型 {target_type}"
+                        f"（{type_def.get('display_name', target_type)}）"
+                        "是只读对象，不能执行动作，拒绝。")
+                found = self.get_object(target_type, target_id)
+                if found is None:
+                    raise ActionRejected(
+                        f"{type_def.get('display_name', target_type)}不存在："
+                        f"{target_id}（动作 {action_id} 的 target_type="
+                        f"{target_type}，请确认目标 id 属于该类型）")
+                # 在副本上计算，事务提交成功后才换入内存（P0-4）
+                target = copy.deepcopy(found)
+                params_ctx = self._validate_params(action, params)
+                # 推导 reschedule_days：new_date 参数 - 目标 promise_date
+                if params.get("new_date") and target.get("promise_date"):
+                    try:
+                        params_ctx["reschedule_days"] = (
+                            date.fromisoformat(str(params["new_date"]))
+                            - date.fromisoformat(str(target["promise_date"]))
+                        ).days
+                    except ValueError:
+                        pass  # 日期格式已在参数校验拦截；目标日期异常则不推导
+                criteria = self._check_submission_criteria(
+                    action, target, params_ctx)
+                changes = self._apply_edit_ops(action, target, params_ctx)
             except ActionRejected as exc:
                 self._write_audit(action_id, target_id, actor, "rejected", {},
                                   rule_ref=exc.detail.get("rule_id"),
                                   message=str(exc))
                 raise
-
-    def _expedite(self, po, params, actor):
-        if po["status"] == "frozen":
-            raise ActionRejected("已冻结订单不能催交，请先解冻（MVP 无解冻动作）。")
-        before = {"status": po["status"], "expedite_count": po["expedite_count"]}
-        po["expedite_count"] += 1
-        if po["status"] not in ("escalated", "rescheduled"):
-            po["status"] = "expediting"
-        changes = {k: {"from": before[k], "to": po[k]} for k in before}
-        audit = self._commit_action(
-            "expedite_po", po, actor, changes, None,
-            params.get("note") or "已催交供应商（MVP 模拟通知）")
-        return {"ok": True, "action": "expedite_po", "object": copy.deepcopy(po),
-                "audit": audit,
-                "message": f"{po['po_no']} 已催交（第 {po['expedite_count']} 次）"}
-
-    def _reschedule(self, po, params, actor):
-        new_date_raw = params.get("new_date")
-        if not new_date_raw:
-            raise ActionRejected("改期必须提供 new_date（YYYY-MM-DD）。")
-        try:
-            new_date = date.fromisoformat(new_date_raw)
-            current = date.fromisoformat(po["promise_date"])
-        except ValueError as exc:
-            raise ActionRejected(f"日期格式应为 YYYY-MM-DD：{exc}") from exc
-        reschedule_days = (new_date - current).days
-        rule = self.rule("reschedule_within_7d")
-        if rule is None:
-            raise ActionRejected("改期规则 reschedule_within_7d 不在已发布定义中，"
-                                 "拒绝改期（请在配置面恢复规则并发布）。")
-        context = {"order": {"reschedule_days": reschedule_days,
-                             "status": po["status"]}}
-        allowed = bool(rule_engine.evaluate(rule["expression"], context))
-        if not allowed:
-            raise ActionRejected(
-                f"改期被规则拒绝：{rule['prose_zh']}"
-                f"（本次改期 {reschedule_days} 天，订单状态 {po['status']}）",
-                detail={"rule_id": rule["id"], "prose_zh": rule["prose_zh"],
-                        "expression": rule["expression"],
-                        "projection_zh": rule_engine.chinese_projection(rule),
-                        "context": context})
-        before = {"promise_date": po["promise_date"], "status": po["status"],
-                  "delay_days": po["delay_days"]}
-        po["promise_date"] = new_date.isoformat()
-        po["status"] = "rescheduled"
-        po["delay_days"] = max(0, po["delay_days"] - reschedule_days)
-        changes = {k: {"from": before[k], "to": po[k]} for k in before}
-        audit = self._commit_action(
-            "reschedule_po", po, actor, changes, rule["id"],
-            f"改期 {reschedule_days} 天，规则校验通过（MVP 模拟 webhook 回写 ERP）")
-        return {"ok": True, "action": "reschedule_po",
-                "object": copy.deepcopy(po), "audit": audit,
-                "message": f"{po['po_no']} 已改期到 {po['promise_date']}"
-                           f"（+{reschedule_days} 天，规则 {rule['id']} 通过）"}
-
-    def _escalate(self, po, params, actor):
-        supplier = self._find("supplier", "supplier_code", po["supplier_code"])
-        rule = self.rule("escalation_required")
-        required = bool(rule) and bool(supplier) and bool(rule_engine.evaluate(
-            rule["expression"], {"order": po, "supplier": supplier[0]}))
-        before = po["status"]
-        po["status"] = "escalated"
-        changes = {"status": {"from": before, "to": "escalated"}}
-        audit = self._commit_action(
-            "escalate_po", po, actor, changes, rule["id"] if rule else None,
-            ((f"规则判定须升级：{rule['prose_zh']}" if required
-              else "规则未强制升级，人工主动升级") + "（MVP 模拟通知采购经理）"))
-        return {"ok": True, "action": "escalate_po", "object": copy.deepcopy(po),
-                "audit": audit, "escalation_required_by_rule": required,
-                "message": f"{po['po_no']} 已升级"
-                           + ("（规则判定须升级）" if required
-                              else "（人工主动升级）")}
+            except Exception as exc:
+                wrapped = ActionRejected(f"动作执行失败：{exc}")
+                try:
+                    self._write_audit(action_id, target_id, actor,
+                                      "rejected", {}, message=str(wrapped))
+                except Exception:
+                    pass
+                raise wrapped from exc
+            rule_ref = criteria[0]["rule_id"] if criteria else None
+            result = {"ok": True, "action": action_id,
+                      "target_type": target_type,
+                      "submission_criteria": criteria}
+            # 升级标注（判定规则，非门禁）：escalation_required 命中与否
+            # 只标注不拦截，人工可主动升级；若配置者把它加进
+            # submission_criteria，则按门禁真查（见 _check_submission_criteria）。
+            if action_id == "escalate_po":
+                rule = self.rule("escalation_required")
+                required = False
+                if rule is not None:
+                    ctx = self._rule_context(action, target, params_ctx, rule)
+                    try:
+                        required = bool(rule_engine.evaluate(
+                            rule["expression"], ctx))
+                    except rule_engine.ExpressionError:
+                        required = False
+                result["escalation_required_by_rule"] = required
+                if rule_ref is None and rule is not None:
+                    rule_ref = rule["id"]
+            display = action.get("display_name", action_id)
+            message = f"{target_id} 已执行{display}"
+            if criteria:
+                message += "（提交条件 " + "、".join(
+                    c["rule_id"] for c in criteria) + " 通过）"
+            try:
+                audit = self._commit_action(action_id, target_type, target,
+                                            actor, changes, rule_ref,
+                                            message)
+            except Exception as exc:
+                # 提交失败：事务已回滚、内存未换入（P0-4）；包装成可读拒绝
+                wrapped = ActionRejected(f"动作执行失败：{exc}")
+                try:
+                    self._write_audit(action_id, target_id, actor,
+                                      "rejected", {}, message=str(wrapped))
+                except Exception:
+                    pass  # 审计本身落库失败时不掩盖原错误
+                raise wrapped from exc
+            result.update({"object": copy.deepcopy(target), "audit": audit,
+                           "message": message})
+            return result

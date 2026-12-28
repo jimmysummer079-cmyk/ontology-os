@@ -116,32 +116,40 @@ class Database:
         return self.meta_get("published_version_id") is not None
 
     def seed(self, ontology, rules, seed_data, note="样例定义 v1（examples/supply-chain）"):
-        """首次启动（或全重置后）灌种子：发布版 v1 + 草稿副本 + 对象/allocations。"""
+        """首次启动灌种子：发布版 v1 + 草稿副本 + 对象/allocations。"""
         with self.conn:
-            version_id = self._insert_version(ontology, rules, note)
-            self._set_published_and_draft(version_id, ontology, rules)
-            for type_id, objs in seed_data["objects"].items():
-                ot = next((o for o in ontology["object_types"] if o["id"] == type_id), None)
-                pk_field = ot["primary_key"] if ot else "id"
-                for obj in objs:
-                    self.conn.execute(
-                        "INSERT OR REPLACE INTO objects(type_id, pk, data_json) "
-                        "VALUES(?, ?, ?)",
-                        (type_id, str(obj[pk_field]), _dump(obj)))
-            for alloc in seed_data.get("allocations", []):
+            return self._seed_locked(ontology, rules, seed_data, note)
+
+    def _seed_locked(self, ontology, rules, seed_data, note):
+        version_id = self._insert_version(ontology, rules, note)
+        self._set_published_and_draft(version_id, ontology, rules)
+        for type_id, objs in seed_data["objects"].items():
+            ot = next((o for o in ontology["object_types"] if o["id"] == type_id), None)
+            pk_field = ot["primary_key"] if ot else "id"
+            for obj in objs:
                 self.conn.execute(
-                    "INSERT OR IGNORE INTO allocations(po_no, so_no) VALUES(?, ?)",
-                    (alloc["po_no"], alloc["so_no"]))
+                    "INSERT OR REPLACE INTO objects(type_id, pk, data_json) "
+                    "VALUES(?, ?, ?)",
+                    (type_id, str(obj[pk_field]), _dump(obj)))
+        for alloc in seed_data.get("allocations", []):
+            self.conn.execute(
+                "INSERT OR IGNORE INTO allocations(po_no, so_no) VALUES(?, ?)",
+                (alloc["po_no"], alloc["so_no"]))
         return version_id
 
-    def wipe(self):
-        """全重置：清全部表（含定义版本与审计），自增序号归零，之后重新 seed。"""
+    def reset(self, ontology, rules, seed_data):
+        """全重置单事务：清表 + 重新 seed，任一步失败整体回滚，
+        不留空库中间态（P0-4）。"""
         with self.conn:
             for table in TABLES:
                 self.conn.execute(f"DELETE FROM {table}")
             self.conn.execute(
                 "DELETE FROM sqlite_sequence WHERE name IN "
                 "('definition_versions', 'edits', 'audit')")
+            return self._seed_locked(
+                ontology, rules, seed_data,
+                "样例定义 v1（examples/supply-chain）")
+
 
     # ------------------------------------------------------------ 定义版本
     def _insert_version(self, ontology, rules, note):
