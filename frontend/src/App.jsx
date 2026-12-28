@@ -15,6 +15,7 @@ import Objects from './components/Objects.jsx';
 import ObjectSets from './components/ObjectSets.jsx';
 import Audit from './components/Audit.jsx';
 import GlobalSearch from './components/GlobalSearch.jsx';
+import CsvImport from './components/CsvImport.jsx';
 
 const TABS = [
   { id: 'graph', group: '配置面', label: '本体图谱' },
@@ -22,6 +23,7 @@ const TABS = [
   { id: 'actions', group: '配置面', label: '动作定义' },
   { id: 'derived', group: '配置面', label: '派生属性' },
   { id: 'decision-tables', group: '配置面', label: '决策表' },
+  { id: 'csv-import', group: '配置面', label: '数据导入' },
   { id: 'work', group: '用户面', label: '延期工作台' },
   { id: 'cargo', group: '用户面', label: '货在哪' },
   { id: 'ask', group: '用户面', label: '问数' },
@@ -220,6 +222,9 @@ export default function App() {
             {tab === 'decision-tables' && (
               <iframe title="决策表试跑" src="/static/decision-tables.html"
                 style={{ width: '100%', height: '70vh', border: 'none' }} />
+            )}
+            {tab === 'csv-import' && (
+              <CsvImport ontology={published.ontology} notify={notify} />
             )}
             {tab === 'work' && (
               <Workbench refreshKey={userRefreshKey} notify={notify}

@@ -29,7 +29,7 @@ import threading
 from datetime import date
 from pathlib import Path
 
-from . import ask as ask_engine, derived as derived_props, object_sets, rules as rule_engine, traversal
+from . import ask as ask_engine, csv_import, derived as derived_props, object_sets, rules as rule_engine, traversal
 from .db import Database, now_iso
 from .validation import validate_definitions, validate_link_type
 
@@ -732,6 +732,105 @@ class Store:
                 },
                 "published_version_id": self.published_version_id,
             }
+    # -------------------------------------------------- CSV 数据导入
+    def _csv_object_type(self, type_id):
+        ot = self.object_type(type_id)
+        if ot is None:
+            raise NotFoundError(f"对象类型不存在：{type_id}")
+        if ot.get("readonly"):
+            raise ValidationError(
+                f"对象类型 {type_id}（{ot.get('display_name', type_id)}）"
+                "是只读对象，不能导入")
+        return ot
+
+    def preview_csv_import(self, type_id, csv_text, mapping=None):
+        """CSV 导入预览：映射 + 逐行校验，不写库（配置面先看清）。"""
+        with self._lock:
+            ot = self._csv_object_type(type_id)
+            try:
+                return csv_import.parse_csv(csv_text, ot, mapping)
+            except csv_import.CsvImportError as exc:
+                raise ValidationError(str(exc)) from exc
+
+    def import_csv(self, type_id, csv_text, mapping=None, mode="upsert",
+                   actor="demo-user"):
+        """CSV 导入落库：只导入有效行，错误行逐条回报；写一条审计。
+
+        mode=upsert 按主键合并更新（只覆盖 CSV 给出的字段）；
+        mode=create_only 遇已存在主键转错误行跳过。全部行都无效时
+        不写对象、审计记 rejected 并抛 ValidationError 带错误清单。
+        """
+        with self._lock:
+            if mode not in ("upsert", "create_only"):
+                raise ValidationError(f"导入模式不合法：{mode}"
+                                      "（upsert / create_only）")
+            ot = self._csv_object_type(type_id)
+            preview = self.preview_csv_import(type_id, csv_text, mapping)
+            pk_field = ot["primary_key"]
+            existing = {str(o.get(pk_field)): o
+                        for o in self.objects.get(type_id, [])}
+            imported, updated, errors = [], [], []
+            skipped_existing = 0
+            to_write = []
+            for row in preview["rows"]:
+                if row["errors"]:
+                    errors.append({"row_number": row["row_number"],
+                                   "errors": row["errors"]})
+                    continue
+                obj = row["object"]
+                pk_value = str(obj[pk_field])
+                if pk_value in existing:
+                    if mode == "create_only":
+                        skipped_existing += 1
+                        errors.append({
+                            "row_number": row["row_number"],
+                            "errors": [f"主键 {obj[pk_field]} 已存在"
+                                       "（create_only 不覆盖）"]})
+                        continue
+                    merged = {**copy.deepcopy(existing[pk_value]), **obj}
+                    to_write.append((pk_value, merged))
+                    updated.append(obj[pk_field])
+                else:
+                    to_write.append((pk_value, copy.deepcopy(obj)))
+                    imported.append(obj[pk_field])
+            message = (f"CSV 导入 {type_id}：新增 {len(imported)}、"
+                       f"更新 {len(updated)}、错误行 {len(errors)}"
+                       f"（模式 {mode}）")
+            if not to_write and not skipped_existing:
+                self._write_audit("csv_import", type_id, actor, "rejected",
+                                  {}, message=message + "，无有效行未落库")
+                raise ValidationError(
+                    message + "，无有效行未落库",
+                    [f"第 {e['row_number']} 行：" + "；".join(e["errors"])
+                     for e in errors] or ["没有可导入的行"])
+            at = now_iso()
+            with self.db.conn:
+                for pk_value, obj in to_write:
+                    self.db.upsert_object(type_id, pk_value, obj)
+                seq = self.db.insert_audit(
+                    at, actor, "csv_import", type_id, "applied",
+                    {"imported": imported, "updated": updated,
+                     "error_rows": [e["row_number"] for e in errors]},
+                    None, message)
+            # 事务提交后换入内存（与动作引擎同口径）
+            objs = self.objects.setdefault(type_id, [])
+            by_pk = {str(o.get(pk_field)): i for i, o in enumerate(objs)}
+            for pk_value, obj in to_write:
+                if pk_value in by_pk:
+                    objs[by_pk[pk_value]] = obj
+                else:
+                    by_pk[pk_value] = len(objs)
+                    objs.append(obj)
+            self.audit.append({
+                "seq": seq, "at": at, "actor": actor, "action": "csv_import",
+                "target": type_id, "outcome": "applied",
+                "changes": {"imported": imported, "updated": updated,
+                            "error_rows": [e["row_number"] for e in errors]},
+                "rule_ref": None, "message": message})
+            return {"ok": True, "object_type": type_id, "mode": mode,
+                    "imported": imported, "updated": updated,
+                    "errors": errors, "summary": preview["summary"],
+                    "audit_seq": seq, "message": message}
 
     # ---------------------------------------------------------- 草稿/版本（配置面）
     def draft_dirty(self):

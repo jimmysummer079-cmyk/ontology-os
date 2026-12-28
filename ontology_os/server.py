@@ -50,6 +50,8 @@ API 一览（前端与 tests 都走这组接口）：
   PUT  /api/draft/derived-properties/<id> {derived_property} 改声明/参数
   DELETE /api/draft/derived-properties/<id> 删声明（发布后运行时不再求值）
   POST /api/definitions/publish       {note} 校验草稿后发布（失败 422 带清单）
+  POST /api/csv-import/preview        {object_type, csv_text, mapping} 映射预览+逐行校验
+  POST /api/csv-import                {object_type, csv_text, mapping, mode} 导入有效行
   POST /api/definitions/rollback      {version_id} 指针切回历史版本
 """
 
@@ -84,6 +86,8 @@ def required_permission(method, path):
         return "reset"
     if path in ("/api/definitions/publish", "/api/definitions/rollback"):
         return "publish"
+    if path.startswith("/api/csv-import"):
+        return "config"  # 导入是配置面写操作，预览含待导入数据同口径
     if path.startswith("/api/draft") or path == "/api/rules/evaluate":
         return "config"  # 草稿含未发布定义，读也要 config；viewer 只读已发布
     if path.startswith("/api/actions/"):
@@ -383,6 +387,15 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/draft/derived-properties":
                 return self._json(STORE.add_draft_derived_property(
                     _unwrap(body, "derived_property")))
+            if path == "/api/csv-import/preview":
+                return self._json(STORE.preview_csv_import(
+                    body.get("object_type", ""), body.get("csv_text", ""),
+                    body.get("mapping")))
+            if path == "/api/csv-import":
+                return self._json(STORE.import_csv(
+                    body.get("object_type", ""), body.get("csv_text", ""),
+                    body.get("mapping"), mode=body.get("mode") or "upsert",
+                    actor=self.identity.subject))
             if path == "/api/definitions/publish":
                 return self._json(STORE.publish(body.get("note") or ""))
             if path == "/api/definitions/rollback":
