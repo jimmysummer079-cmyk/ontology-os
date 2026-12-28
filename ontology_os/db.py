@@ -52,15 +52,16 @@ CREATE TABLE IF NOT EXISTS edits (
     rule_ref     TEXT
 );
 CREATE TABLE IF NOT EXISTS audit (
-    seq          INTEGER PRIMARY KEY AUTOINCREMENT,
-    at           TEXT NOT NULL,
-    actor        TEXT NOT NULL,
-    action       TEXT NOT NULL,
-    target       TEXT NOT NULL,
-    outcome      TEXT NOT NULL,
-    changes_json TEXT NOT NULL,
-    rule_ref     TEXT,
-    message      TEXT NOT NULL DEFAULT ''
+    seq                INTEGER PRIMARY KEY AUTOINCREMENT,
+    at                 TEXT NOT NULL,
+    actor              TEXT NOT NULL,
+    action             TEXT NOT NULL,
+    target             TEXT NOT NULL,
+    outcome            TEXT NOT NULL,
+    changes_json       TEXT NOT NULL,
+    rule_ref           TEXT,
+    message            TEXT NOT NULL DEFAULT '',
+    definition_version INTEGER
 );
 CREATE TABLE IF NOT EXISTS idempotency_keys (
     key          TEXT PRIMARY KEY,
@@ -106,7 +107,20 @@ class Database:
             self.conn.execute("PRAGMA journal_mode=WAL")
             self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.executescript(SCHEMA)
+        self._migrate_audit_definition_version()
         self.conn.commit()
+
+    def _migrate_audit_definition_version(self):
+        """旧库 audit 表没有 definition_version 列时补上（可空）。
+
+        审计记录绑定写入当时的已发布定义版本；迁移前的历史记录无从
+        追溯当时版本，保持 NULL（界面/CSV 显示为空），不回填、不篡改。
+        """
+        columns = {row["name"] for row in
+                   self.conn.execute("PRAGMA table_info(audit)")}
+        if "definition_version" not in columns:
+            self.conn.execute(
+                "ALTER TABLE audit ADD COLUMN definition_version INTEGER")
 
     @property
     def kind(self):
@@ -274,18 +288,22 @@ class Database:
                  "changes": json.loads(r["changes_json"]), "rule_ref": r["rule_ref"]}
                 for r in self.conn.execute("SELECT * FROM edits ORDER BY id")]
 
-    def insert_audit(self, at, actor, action, target, outcome, changes, rule_ref, message):
+    def insert_audit(self, at, actor, action, target, outcome, changes, rule_ref,
+                     message, definition_version=None):
         cur = self.conn.execute(
             "INSERT INTO audit(at, actor, action, target, outcome, changes_json, "
-            "rule_ref, message) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
-            (at, actor, action, target, outcome, _dump(changes), rule_ref, message))
+            "rule_ref, message, definition_version) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (at, actor, action, target, outcome, _dump(changes), rule_ref,
+             message, definition_version))
         return cur.lastrowid
 
     def load_audit(self):
         return [{"seq": r["seq"], "at": r["at"], "actor": r["actor"],
                  "action": r["action"], "target": r["target"], "outcome": r["outcome"],
                  "changes": json.loads(r["changes_json"]), "rule_ref": r["rule_ref"],
-                 "message": r["message"]}
+                 "message": r["message"],
+                 "definition_version": r["definition_version"]}
                 for r in self.conn.execute("SELECT * FROM audit ORDER BY seq")]
 
     # ------------------------------------------------------------ 对象集

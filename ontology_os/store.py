@@ -817,6 +817,7 @@ class Store:
                     [f"第 {e['row_number']} 行：" + "；".join(e["errors"])
                      for e in errors] or ["没有可导入的行"])
             at = now_iso()
+            definition_version = self.published_version_id
             with self.db.conn:
                 for pk_value, obj in to_write:
                     self.db.upsert_object(type_id, pk_value, obj)
@@ -824,7 +825,7 @@ class Store:
                     at, actor, "csv_import", type_id, "applied",
                     {"imported": imported, "updated": updated,
                      "error_rows": [e["row_number"] for e in errors]},
-                    None, message)
+                    None, message, definition_version=definition_version)
             # 事务提交后换入内存（与动作引擎同口径）
             objs = self.objects.setdefault(type_id, [])
             by_pk = {str(o.get(pk_field)): i for i, o in enumerate(objs)}
@@ -839,7 +840,8 @@ class Store:
                 "target": type_id, "outcome": "applied",
                 "changes": {"imported": imported, "updated": updated,
                             "error_rows": [e["row_number"] for e in errors]},
-                "rule_ref": None, "message": message})
+                "rule_ref": None, "message": message,
+                "definition_version": definition_version})
             return {"ok": True, "object_type": type_id, "mode": mode,
                     "imported": imported, "updated": updated,
                     "errors": errors, "summary": preview["summary"],
@@ -1012,18 +1014,21 @@ class Store:
                        f"{material_code} {from_warehouse} -> "
                        f"{to_warehouse} x{qty}")
             at = now_iso()
+            definition_version = self.published_version_id
             with self.db.conn:  # 对象 + 审计同事务
                 self.db.upsert_object("transfer_order",
                                       order["transfer_no"], order)
                 seq = self.db.insert_audit(
                     at, actor, "create_transfer_draft",
-                    order["transfer_no"], "applied", changes, None, message)
+                    order["transfer_no"], "applied", changes, None, message,
+                    definition_version=definition_version)
             self.objects.setdefault("transfer_order", []).append(order)
             audit = {"seq": seq, "at": at, "actor": actor,
                      "action": "create_transfer_draft",
                      "target": order["transfer_no"], "outcome": "applied",
                      "changes": changes, "rule_ref": None,
-                     "message": message}
+                     "message": message,
+                     "definition_version": definition_version}
             self.audit.append(audit)
             return {"ok": True, "object": copy.deepcopy(order),
                     "audit": audit, "message": message}
@@ -1492,13 +1497,18 @@ class Store:
 
     def _write_audit(self, action_id, target_id, actor, outcome, changes,
                      rule_ref=None, message=""):
+        # 绑定写入当时的已发布定义版本；发布/回滚后新审计自动绑新版，
+        # 历史记录不回填。拒绝/鉴权拒绝同样留痕当时版本。
         at = now_iso()
+        definition_version = self.published_version_id
         with self.db.conn:  # 审计单独落库；成功动作的 edits+对象在同一事务里
             seq = self.db.insert_audit(at, actor, action_id, target_id, outcome,
-                                       changes, rule_ref, message)
+                                       changes, rule_ref, message,
+                                       definition_version=definition_version)
         entry = {"seq": seq, "at": at, "actor": actor, "action": action_id,
                  "target": target_id, "outcome": outcome, "changes": changes,
-                 "rule_ref": rule_ref, "message": message}
+                 "rule_ref": rule_ref, "message": message,
+                 "definition_version": definition_version}
         self.audit.append(entry)
         return entry
 
@@ -1520,14 +1530,20 @@ class Store:
             buf = io.StringIO()
             writer = csv.writer(buf)
             writer.writerow(["seq", "at", "actor", "action", "target",
-                             "outcome", "changes", "rule_ref", "message"])
+                             "outcome", "definition_version", "changes",
+                             "rule_ref", "message"])
             for a in rows:
                 changes = "；".join(
                     f"{k}: {v.get('from')} -> {v.get('to')}"
                     if isinstance(v, dict) else f"{k}: {v}"
                     for k, v in (a.get("changes") or {}).items())
+                # 旧记录无版本（迁移前写入）导出为空，不臆造版本号
+                definition_version = a.get("definition_version")
                 writer.writerow([a["seq"], a["at"], a["actor"], a["action"],
-                                 a["target"], a["outcome"], changes,
+                                 a["target"], a["outcome"],
+                                 "" if definition_version is None
+                                 else definition_version,
+                                 changes,
                                  a.get("rule_ref") or "",
                                  a.get("message") or ""])
             return "\ufeff" + buf.getvalue()
@@ -1540,6 +1556,7 @@ class Store:
         （如调拨的调出/调入仓库存）：任一失败全部回滚，审计 changes
         合并三者前后变化。"""
         at = now_iso()
+        definition_version = self.published_version_id
         pk_field = self.object_type(target_type)["primary_key"]
         target_id = target[pk_field]
         extra_objects = extra_objects or []
@@ -1555,7 +1572,8 @@ class Store:
             edit_id = self.db.insert_edit(at, action_id, target_id, actor,
                                           changes, rule_ref)
             seq = self.db.insert_audit(at, actor, action_id, target_id,
-                                       "applied", changes, rule_ref, message)
+                                       "applied", changes, rule_ref, message,
+                                       definition_version=definition_version)
             if idempotency:
                 # 幂等记录与动作同事务：提交失败不留键，可安全重试（P0-5）
                 stored = {**(result_template or {}),
@@ -1566,7 +1584,8 @@ class Store:
                                     "outcome": "applied",
                                     "changes": changes,
                                     "rule_ref": rule_ref,
-                                    "message": message},
+                                    "message": message,
+                                    "definition_version": definition_version},
                           "message": message}
                 self.db.insert_idempotency(idempotency[0], idempotency[1],
                                            stored)
@@ -1590,7 +1609,8 @@ class Store:
                            "changes": changes, "rule_ref": rule_ref})
         entry = {"seq": seq, "at": at, "actor": actor, "action": action_id,
                  "target": target_id, "outcome": "applied", "changes": changes,
-                 "rule_ref": rule_ref, "message": message}
+                 "rule_ref": rule_ref, "message": message,
+                 "definition_version": definition_version}
         self.audit.append(entry)
         return entry
 

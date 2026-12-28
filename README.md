@@ -10,7 +10,7 @@ Palantir 式**语义 + 动能**双半本体的可运行实现：对象/属性/�
 > 决策表最小版（试跑页）、样例④「货在哪」种子版、全局搜索、审计导出 CSV、
 > 发布前差异、智能问数最小版（规则解析、带口径与出处）、派生属性声明化
 > （定义声明、配置面可看可改）、样例②设备维护故障工单种子版、CSV 数据导入（配置面映射预览/逐行校验/只导有效行）、样例③库存调拨多仓平衡种子版（三仓库存缺口/富余、顺序分配建议、调拨草稿→规则门禁执行、同事务回写审计、幂等防双击）、内嵌 5 分钟走查引导（首次访问自动弹出，工作台处置→对象浏览器→货在哪→问数→审计五步，逐步切页签提示、可跳过可重开），
-> **263 个测试全过**（2026-12-29 实测）。项目名、协议为占位
+> **270 个测试全过**（2026-12-29 实测）。项目名、协议为占位
 > 默认（ontology-os / Apache-2.0），待项目所有者拍板。样例数据全部虚构。
 > 未含：企业连接器。对象集见 `docs/object-sets.md`，决策表见
 > `docs/decision-tables.md`，货在哪走查见 `docs/cargo-tracking-walkthrough.md`，
@@ -50,7 +50,7 @@ python3 -m ontology_os serve
 
 没装则用内置受限安全求值器（白名单 AST，绝不 `eval` 任意代码）。样例规则只用
 两引擎共同子集（基线版 27 个测试双引擎各跑一遍均全过，2026-12-26 实测；
-当前 263 个集成测试以内置求值器实测为准，zen 集成版待双引擎复测）。
+当前 270 个集成测试以内置求值器实测为准，zen 集成版待双引擎复测）。
 
 ## 鉴权（默认演示模式）
 
@@ -75,7 +75,8 @@ MCP 网关（只读工具 + 动作提议 + 审批，写不直改数据）见
 - **用户面**：延期工作台（KPI、风险队列、延期风险分/齐套率派生函数拆解、催交/
   改期/升级处置，规则拒绝时展示语文原文与中文投影）、货在哪（箱单位置/ETA/
   时间线/待决策队列）、对象浏览器（类型切换、搜索、详情含关联对象）、对象集
-  （保存/预览命中/批量预检与执行，逐条报结果）、审计日志（筛选 + 导出 CSV）、
+  （保存/预览命中/批量预检与执行，逐条报结果）、审计日志（筛选 + 导出 CSV，
+  每条绑定写入当时的已发布定义版本 `definition_version`，旧记录为空）、
   顶栏全局搜索（跨对象类型分组命中、点击跳详情）；发布弹窗先展示草稿 vs
   已发布差异（新增/删除/字段级变更）再确认。
 
@@ -155,8 +156,8 @@ MCP 网关（只读工具 + 动作提议 + 审批，写不直改数据）见
 | `GET/POST /api/object-sets`、`GET/PUT/DELETE /api/object-sets/<id>` | 对象集定义保存/复用（dynamic 过滤 DSL / static 主键列表） |
 | `POST /api/object-sets/preview`、`POST /api/object-sets/<id>/evaluate` | 对象集求值（预览不保存 / 已保存按当前数据） |
 | `POST /api/object-sets/<id>/batch-action` `{action_id, params, dry_run}` | 对象集批量处置（dry_run 预检规则，执行逐条报结果） |
-| `GET /api/audit` | 审计日志（需 audit 权限；演示模式回环可用） |
-| `GET /api/audit.csv?action=&outcome=` | 审计导出 CSV（可按动作/结果筛选，界面「导出 CSV」按钮） |
+| `GET /api/audit` | 审计日志（需 audit 权限；演示模式回环可用；每条带 `definition_version`，旧记录为 null） |
+| `GET /api/audit.csv?action=&outcome=` | 审计导出 CSV（可按动作/结果筛选，含 `definition_version` 列，旧记录为空；界面「导出 CSV」按钮） |
 | `GET /api/draft` | 草稿定义（ontology + rules） |
 | `POST/PUT/DELETE /api/draft/object-types[/<id>]` | 草稿对象类型增改删（有链接引用拒绝删） |
 | `POST/DELETE /api/draft/link-types[/<id>]` | 草稿链接增删 |
@@ -200,7 +201,7 @@ ontology-os/
     rules.json      # 规则三联体（语文原文+表达式+字段绑定+自带真/假样例）
     seed.json       # 种子数据（虚构，含延期/冻结/未延期与货物实例）
     walkthrough.md  # 逐步走查与预期结果
-  tests/            # unittest 263 个用例（零依赖）
+  tests/            # unittest 270 个用例（零依赖）
 ```
 
 定义文件用 JSON 而非 YAML：Python 标准库可直接解析、零依赖启动；字段命名与架构
@@ -217,7 +218,7 @@ make test        # 或 python3 -m unittest discover -s tests -v
 内存与库不分叉）、通用链接遍历、AI 起草、物化规划器、规则样例同步、
 链接连接键、改期防绕过/状态机/幂等、对象集与界面、决策表、货在哪、
 全局搜索/审计导出/发布差异、智能问数、派生属性声明化、设备维护样例。
-2026-12-29 实测：**263 tests OK**；服务冒烟（首页/health demo-loopback）通过。
+2026-12-29 实测：**270 tests OK**；服务冒烟（首页/health demo-loopback）通过。
 
 ## 与完整愿景的差距（诚实标注）
 
