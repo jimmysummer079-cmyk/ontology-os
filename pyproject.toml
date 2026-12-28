@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ontology-os"
+version = "0.2.0"
+description = "开源企业本体系统 MVP：SQLite 持久化 + 定义草稿/发布/回滚 + 对象/链接/映射 + 规则三联体 + 动作引擎 + 审计（供应链样例）"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+# 零必填依赖：标准库即可启动。zen-engine 为可选依赖，装了自动用作规则引擎。
+dependencies = []
+
+[project.optional-dependencies]
+zen = ["zen-engine==2.1.8"]
+
+[project.scripts]
+ontology-os = "ontology_os.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["ontology_os*"]

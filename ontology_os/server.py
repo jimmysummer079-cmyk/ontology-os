@@ -1,0 +1,244 @@
+"""HTTP 服务（Python 标准库 http.server，零必填依赖）。
+
+设计取舍：架构选型里 API 层原拟 FastAPI，MVP 有意偏离为标准库实现，
+克隆后一条命令即可启动（无 pip install）；zen-engine 仍为可选依赖。
+路由与 JSON 契约与框架无关，将来换 FastAPI 时接口不变。
+
+API 一览（前端与 tests 都走这组接口）：
+  GET  /                              Web 界面（静态页，配置面+用户面）
+  GET  /api/health                    健康检查 + 规则引擎 + 已发布版本 + DB 类型
+  GET  /api/ontology                  已发布本体图谱（对象/链接/动作/表/join）
+  GET  /api/objects?type=&q=          对象列表（q 任一字段模糊搜索）
+  GET  /api/objects/<type>/<id>       对象详情 + 关联对象（PO 附 derived）
+  GET  /api/rules                     已发布规则三联体列表（含中文投影）
+  POST /api/rules/<id>/try            {context} 规则试跑
+  POST /api/rules/validate            {expression} 残缺表达式诊断
+  GET  /api/workbench                 延期订单队列（标记 + derived 派生函数）
+  POST /api/actions/<id>              {target_id, params, actor} 执行动作
+  GET  /api/audit                     审计日志
+  POST /api/reset                     全重置（定义回 v1、数据回种子）
+  -- 配置面：草稿编辑不影响运行时，发布后生效（§4.3）--
+  GET  /api/definitions/versions      {published_version_id, versions, draft_dirty}
+  GET  /api/draft                     {ontology, rules} 草稿定义
+  POST /api/draft/object-types        {object_type} 新增（id 重复 422）
+  PUT  /api/draft/object-types/<id>   {object_type} 更新（不存在 404）
+  DELETE /api/draft/object-types/<id> 有链接引用则 422 拒绝
+  POST /api/draft/link-types          {link_type} 新增
+  DELETE /api/draft/link-types/<id>
+  POST /api/draft/rules               {rule} 新增
+  PUT  /api/draft/rules/<id>          {rule} 更新
+  DELETE /api/draft/rules/<id>
+  PUT  /api/draft/action-types/<id>   {action_type} 只改定义，执行逻辑仍内置
+  POST /api/definitions/publish       {note} 校验草稿后发布（失败 422 带清单）
+  POST /api/definitions/rollback      {version_id} 指针切回历史版本
+"""
+
+import json
+import mimetypes
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlparse
+
+from . import rules as rule_engine
+from .store import ActionRejected, NotFoundError, Store, ValidationError
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+STORE = Store()  # 导入时内存库；serve(db_path=...) 时换成文件库
+
+
+def _unwrap(body, key):
+    """接受 {object_type: {...}} 包装，也接受裸对象（前端两种写法都兼容）。"""
+    if isinstance(body, dict) and isinstance(body.get(key), dict):
+        return body[key]
+    return body
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):  # 保持终端干净
+        pass
+
+    # ------------------------------------------------------------ helpers
+    def _json(self, payload, status=200):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _body(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if not length:
+            return {}
+        try:
+            return json.loads(self.rfile.read(length).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            raise ActionRejected("请求体不是合法 JSON")
+
+    def _static(self, name):
+        path = (STATIC_DIR / name).resolve()
+        if STATIC_DIR.resolve() not in path.parents and path != STATIC_DIR.resolve():
+            return self._json({"error": "not found"}, 404)
+        if not path.is_file():
+            return self._json({"error": "not found"}, 404)
+        body = path.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type",
+                         (mimetypes.guess_type(path.name)[0] or "text/plain")
+                         + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _dispatch(self, handler):
+        """统一错误映射：拒绝/校验 422、不存在 404、其余 500（都回 JSON）。"""
+        try:
+            return handler()
+        except ActionRejected as exc:
+            return self._json({"ok": False, "error": str(exc), **exc.detail}, 422)
+        except ValidationError as exc:
+            return self._json({"ok": False, "error": str(exc),
+                               "errors": exc.errors}, 422)
+        except NotFoundError as exc:
+            return self._json({"ok": False, "error": str(exc)}, 404)
+        except rule_engine.ExpressionError as exc:
+            return self._json({"ok": False, "error": str(exc)}, 422)
+        except Exception as exc:  # 兜底：给 JSON 错误而不是断连接
+            return self._json({"error": str(exc)}, 500)
+
+    # ------------------------------------------------------------ routes
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        path, query = parsed.path, parse_qs(parsed.query)
+
+        def route():
+            if path in ("/", "/index.html"):
+                return self._static("index.html")
+            if path.startswith("/static/"):
+                return self._static(unquote(path[len("/static/"):]))
+            if path == "/api/health":
+                return self._json({
+                    "ok": True, "rule_engine": rule_engine.ENGINE,
+                    "ontology": STORE.ontology["name"],
+                    "published_version_id": STORE.published_version_id,
+                    "db": STORE.db_kind, "db_kind": STORE.db_kind,
+                    "db_path": STORE.db_path})
+            if path == "/api/ontology":
+                return self._json(STORE.graph())
+            if path == "/api/objects":
+                type_id = (query.get("type") or ["purchase_order"])[0]
+                q = (query.get("q") or [None])[0]
+                if STORE.object_type(type_id) is None:
+                    return self._json({"error": f"对象类型不存在：{type_id}"}, 404)
+                return self._json({"type": type_id, "q": q,
+                                   "objects": STORE.list_objects(type_id, q)})
+            if path.startswith("/api/objects/"):
+                _, _, _, type_id, pk = path.split("/", 4)
+                detail = STORE.object_detail(type_id, unquote(pk))
+                if detail is None:
+                    return self._json({"error": "对象不存在"}, 404)
+                return self._json(detail)
+            if path == "/api/rules":
+                return self._json({"rules": [STORE.rule_view(r) for r in STORE.rules],
+                                   "engine": rule_engine.ENGINE})
+            if path == "/api/workbench":
+                return self._json(STORE.workbench())
+            if path == "/api/audit":
+                return self._json({"audit": STORE.audit})
+            if path == "/api/definitions/versions":
+                return self._json(STORE.versions_view())
+            if path == "/api/draft":
+                return self._json(STORE.draft_view())
+            return self._json({"error": f"not found: {path}"}, 404)
+
+        return self._dispatch(route)
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+
+        def route():
+            body = self._body()
+            if path == "/api/reset":
+                return self._json(STORE.reset())
+            if path == "/api/rules/validate":
+                return self._json(rule_engine.validate(body.get("expression", "")))
+            if path.startswith("/api/rules/") and path.endswith("/try"):
+                rule_id = unquote(path.split("/")[3])
+                return self._json(STORE.try_rule(rule_id, body.get("context") or {}))
+            if path.startswith("/api/actions/"):
+                action_id = unquote(path.split("/")[3])
+                result = STORE.apply_action(action_id, body.get("target_id", ""),
+                                            body.get("params") or {},
+                                            body.get("actor") or "demo-user")
+                return self._json(result)
+            if path == "/api/draft/object-types":
+                return self._json(STORE.add_draft_object_type(
+                    _unwrap(body, "object_type")))
+            if path == "/api/draft/link-types":
+                return self._json(STORE.add_draft_link_type(
+                    _unwrap(body, "link_type")))
+            if path == "/api/draft/rules":
+                return self._json(STORE.add_draft_rule(_unwrap(body, "rule")))
+            if path == "/api/definitions/publish":
+                return self._json(STORE.publish(body.get("note") or ""))
+            if path == "/api/definitions/rollback":
+                return self._json(STORE.rollback(body.get("version_id")))
+            return self._json({"error": f"not found: {path}"}, 404)
+
+        return self._dispatch(route)
+
+    def do_PUT(self):
+        path = urlparse(self.path).path
+
+        def route():
+            body = self._body()
+            parts = path.split("/")  # ['', 'api', 'draft', <kind>, <id>]
+            if len(parts) == 5 and parts[2] == "draft":
+                kind, item_id = parts[3], unquote(parts[4])
+                if kind == "object-types":
+                    return self._json(STORE.update_draft_object_type(
+                        item_id, _unwrap(body, "object_type")))
+                if kind == "rules":
+                    return self._json(STORE.update_draft_rule(
+                        item_id, _unwrap(body, "rule")))
+                if kind == "action-types":
+                    return self._json(STORE.update_draft_action_type(
+                        item_id, _unwrap(body, "action_type")))
+            return self._json({"error": f"not found: {path}"}, 404)
+
+        return self._dispatch(route)
+
+    def do_DELETE(self):
+        path = urlparse(self.path).path
+
+        def route():
+            parts = path.split("/")  # ['', 'api', 'draft', <kind>, <id>]
+            if len(parts) == 5 and parts[2] == "draft":
+                kind, item_id = parts[3], unquote(parts[4])
+                if kind == "object-types":
+                    return self._json(STORE.delete_draft_object_type(item_id))
+                if kind == "link-types":
+                    return self._json(STORE.delete_draft_link_type(item_id))
+                if kind == "rules":
+                    return self._json(STORE.delete_draft_rule(item_id))
+            return self._json({"error": f"not found: {path}"}, 404)
+
+        return self._dispatch(route)
+
+
+def serve(host="127.0.0.1", port=8765, db_path=None):
+    global STORE
+    if db_path is not None:
+        STORE.close()
+        STORE = Store(db_path)
+    server = ThreadingHTTPServer((host, port), Handler)
+    print(f"ontology-os MVP 已启动：http://{host}:{port}/"
+          f"（规则引擎：{rule_engine.ENGINE}，已发布定义 "
+          f"v{STORE.published_version_id}，DB：{STORE.db_kind} {STORE.db_path}，"
+          "Ctrl+C 停止）")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n已停止。")
+    finally:
+        server.server_close()

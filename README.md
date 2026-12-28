@@ -1,0 +1,175 @@
+# ontology-os（占位名）· 开源企业本体系统 MVP
+
+Palantir 式**语义 + 动能**双半本体的可运行实现：对象/属性/链接/映射（语义）+
+规则三联体/动作/审计（动能），配置面与用户面是同一套定义驱动的两面。
+内置供应链样例「供应商交付延期处置」，克隆下来一条命令就能打开、点、改、发布、看结果。
+
+> 状态：**完整 MVP**（2026-12-26，v0.2.0）。项目名、协议为占位默认
+> （ontology-os / Apache-2.0），待项目所有者拍板；尚未发布到 GitHub。样例数据全部虚构。
+> 架构设计见上级目录 `../architecture-design.md`（§13 样例交付、§14 路线图、§15 仓库结构）。
+
+## 一条命令启动
+
+```bash
+cd ontology-os
+python3 -m ontology_os serve        # 或 make demo
+```
+
+浏览器打开 **http://127.0.0.1:8765/**（`--port` 可改端口）。零必填依赖：只需
+Python ≥ 3.10 标准库，前端构建产物已随仓库分发（`ontology_os/static/`），
+不需要 Node。后端用标准库 `http.server` 托管 API 与 React 前端
+（对架构选型 FastAPI 的有意偏离：克隆即跑优先，接口不变）。
+
+**持久化**：状态存 SQLite，默认 `./data/ontology.db`（`--db` 或环境变量
+`ONTOLOGY_OS_DB` 可改，`--db :memory:` 切内存）。重启后对象状态、edits、审计、
+定义版本全部保留。页面右上角「重置种子数据」全重置（定义回样例 v1、清版本与审计），
+演示可重复走查。
+
+可选：装上 zen-engine 后自动改用 GoRules ZEN 做规则引擎（页面顶部显示当前引擎）：
+
+```bash
+pip install "zen-engine==2.1.8"     # 或 pip install -e ".[zen]"
+python3 -m ontology_os serve
+```
+
+没装则用内置受限安全求值器（白名单 AST，绝不 `eval` 任意代码）。样例规则只用
+两引擎共同子集，结果一致（27 个测试双引擎各跑一遍均全过，2026-12-26 实测）。
+
+## 两面与联动
+
+- **配置面**：本体图谱（React Flow 画布，节点拖拽、拖端口连线新建链接、双击新增
+  对象类型、点节点编辑属性与表/字段映射、映射层开关叠加物理表与 join、规则/动作
+  节点挂靠）、规则三联体编辑（语文原文 / 中文投影 / 表达式+字段绑定三栏对照、试跑、
+  表达式校验）、动作定义编辑。所有编辑只改**草稿**。
+- **发布/回滚**：顶部「发布」把草稿校验（链接两端、规则表达式、id 唯一、动作引用）
+  后快照为不可变版本、切换版本指针热生效，用户面立刻按新定义运行；「版本历史」
+  可回滚到任一历史版本（数据 edits 与审计不回滚，靠补偿动作，符合架构 §4.3）。
+- **用户面**：延期工作台（KPI、风险队列、延期风险分/齐套率派生函数拆解、催交/
+  改期/升级处置，规则拒绝时展示语文原文与中文投影）、对象浏览器（类型切换、搜索、
+  详情含关联对象）、审计日志（筛选）。
+
+## 走查：配置面 → 发布 → 用户面（约 5 分钟）
+
+### 1. 配置面 · 本体图谱（建模 + 数据映射）
+- 打开首页默认在「配置面 · 本体图谱」：6 个对象节点（采购订单/供应商/物料/库存/
+  到货单 + 客户订单只读），连线是链接类型（带基数），规则/动作小节点挂靠对象。
+- **点「采购订单」节点** → 右侧看属性与对象↔表/字段映射（如 `delay_days` ←
+  `erp_po_line.delay_days`）、backing 表与表↔表 join 键
+  （`erp_po_header.po_no = erp_po_line.po_no`）；可直接改显示名/属性/映射保存到草稿。
+- **勾选「显示映射层」** → 物理表节点与 join 关系叠加同一画布。
+- 试着拖一个节点端口到另一节点新建链接，或双击空白新增对象类型；顶部出现
+  「草稿有未发布变更」。先别发布，用户面此时仍按已发布版运行——这正是草稿隔离。
+
+### 2. 配置面 · 规则三联体（规则配置）
+- 切到「规则三联体」：3 条规则三栏对照——① 语文原文 ② 中文投影（确定性拼句，
+  读到的就是执行的）③ 表达式 + 字段绑定（别名→对象.属性→物理列）。
+- 把 `reschedule_within_7d` 表达式改成 `order.reschedule_days <= 3 and ...`
+  保存草稿，点顶部「发布」→ 新版本生效。再去工作台改期 +5 天，预期被新规则拒绝；
+  到「版本历史」回滚 v1，+5 天恢复可执行。发布校验失败（如表达式写残）会返回
+  错误清单且不切换版本。
+- 每条规则可改试跑上下文 JSON 点「试跑」；表达式校验框预填残缺表达式
+  `order.reschedule_days <=`，预期得到语法诊断而不是崩溃。
+
+### 3. 用户面 · 延期工作台（解决问题）
+- 切到「用户面 · 延期工作台」：延期队列 3 张单，带延期风险分与齐套率。
+  `PO-2026-001`（A 级供应商、延期 5 天）带红色「规则判定：须升级」与黄色
+  「缺料风险」标记，影响客户订单 `SO-9001`；未延期的 `PO-2026-004` 不在队列。
+- **点选 PO-2026-001** → 处置面板：新交期改成承诺交期 +10 天（2026-12-31）
+  执行改期 → 预期被规则拒绝（红色说明含语文原文与中文投影），状态不变。
+  改回 +5 天（2026-12-26）执行 → 成功：状态「已改期」、延期归零、队列刷新。
+  **重启服务再打开，状态仍在**（SQLite 持久化）。
+- 催交/升级即时更新；冻结单 `PO-2026-003` 改期/催交应被拒。
+- 「对象浏览器」搜索 `PO-2026-001` 看详情与关联对象；「审计日志」每次动作一条
+  记录（成功/被拒绝都留痕，含变更前后值与依据规则）。
+
+### 4. 代码走查（顺着业务逻辑读）
+`examples/supply-chain/seed.json`（种子）→ `ontology.json`（对象/映射）→
+`rules.json`（三联体）→ `ontology_os/db.py`（SQLite 与版本）→
+`ontology_os/store.py`（草稿/发布/动作引擎/审计）→ `ontology_os/functions.py`
+（延期风险分/齐套率）→ `ontology_os/rules.py`（表达式求值/校验/中文投影）→
+`ontology_os/server.py`（API）→ `frontend/src/`（React 两面 UI）。
+更细的逐步预期见 `examples/supply-chain/walkthrough.md`。
+
+## API 一览
+
+| 接口 | 说明 |
+|---|---|
+| `GET /api/health` | 健康检查 + 规则引擎 + 已发布版本 + DB 类型 |
+| `GET /api/ontology` | 已发布本体图谱（对象/链接/动作/表/join） |
+| `GET /api/objects?type=&q=` | 对象列表（q 任一字段模糊搜索） |
+| `GET /api/objects/<type>/<id>` | 对象详情 + 关联对象 + derived |
+| `GET /api/rules` | 已发布规则三联体（含中文投影） |
+| `POST /api/rules/<id>/try` `{context}` | 规则试跑 |
+| `POST /api/rules/validate` `{expression}` | 表达式校验/诊断 |
+| `GET /api/workbench` | 延期队列（标记 + 风险分/齐套率） |
+| `POST /api/actions/<id>` `{target_id, params, actor}` | 执行催交/改期/升级（拒绝 422 + 规则说明） |
+| `GET /api/audit` | 审计日志 |
+| `GET /api/draft` | 草稿定义（ontology + rules） |
+| `POST/PUT/DELETE /api/draft/object-types[/<id>]` | 草稿对象类型增改删（有链接引用拒绝删） |
+| `POST/DELETE /api/draft/link-types[/<id>]` | 草稿链接增删 |
+| `POST/PUT/DELETE /api/draft/rules[/<id>]` | 草稿规则增改删 |
+| `PUT /api/draft/action-types/<id>` | 草稿动作定义编辑 |
+| `GET /api/definitions/versions` | 版本列表 + 已发布指针 + 草稿脏标记 |
+| `POST /api/definitions/publish` `{note}` | 校验并发布草稿为新版本 |
+| `POST /api/definitions/rollback` `{version_id}` | 版本指针切回历史版本 |
+| `POST /api/reset` | 全重置回种子（定义 v1 + 清审计） |
+
+## 目录说明
+
+```
+ontology-os/
+  README.md / LICENSE (Apache-2.0) / Makefile / pyproject.toml
+  ontology_os/
+    __main__.py     # python3 -m ontology_os serve [--db 路径]
+    server.py       # 标准库 HTTP 服务 + API 路由（托管前端构建产物）
+    store.py        # 草稿/发布/回滚 + 动作引擎 + 审计（唯一写入口）
+    db.py           # SQLite：元模型版本/对象/edits/审计
+    functions.py    # 派生函数：延期风险分、齐套率（带拆解）
+    rules.py        # 规则表达式求值/校验/中文投影（zen 优先，内置受限求值器兜底）
+    static/         # React 前端构建产物（随仓库分发，克隆即跑）
+  frontend/         # React + Vite + React Flow 源码（make build-frontend 重建）
+  examples/supply-chain/
+    ontology.json   # 样例本体：5 对象 + 客户订单只读，属性/链接/表字段映射/join 键
+    rules.json      # 规则三联体 ×3（语文原文+表达式+字段绑定+自带真/假样例）
+    seed.json       # 种子数据（虚构，含延期/冻结/未延期实例）
+    walkthrough.md  # 逐步走查与预期结果
+  tests/            # unittest 27 个用例（零依赖）
+```
+
+定义文件用 JSON 而非 YAML：Python 标准库可直接解析、零依赖启动；字段命名与架构
+设计 §5 元模型一致，后续可无损转 YAML。
+
+## 测试
+
+```bash
+make test        # 或 python3 -m unittest discover -s tests -v
+```
+
+覆盖：三联体真/假样例、残缺/危险表达式诊断、改期超限/冻结被拒且写审计、合法
+动作改状态+审计、工作台标记、本体定义完整性、**持久化重启保留、草稿不影响运行时、
+发布后新规则生效、发布校验失败、回滚恢复、新对象类型+链接发布后进图谱、派生函数
+范围与单调性、q 搜索、全重置、HTTP 全流程**。2026-12-26 实测：内置引擎与
+zen-engine 2.1.8（venv）各跑一遍，均为 **27 tests OK**；服务冒烟（health/首页/
+JS 资源/workbench derived/改期拒绝与成功/重启持久化）通过。
+
+## 与完整愿景的差距（诚实标注）
+
+| 能力 | MVP 现状 | 后续阶段 |
+|---|---|---|
+| 前端 | React + Vite + React Flow 图谱编辑（拖拽/连线/编辑/发布） | 决策表编辑器、问数界面 |
+| 后端 | 标准库 http.server + SQLite 持久化、版本发布/回滚 | FastAPI/PG（接口不变时再换） |
+| 规则引擎 | zen-engine 可选嵌入；无 zen 时受限求值器 | ZEN 正式依赖 + 决策表 + 表达式→SQL 下推 |
+| 动作执行 | 内置三动作逻辑；草稿改动作定义只改展示/参数/提交条件引用，改期规则固定绑定 | 声明式 edits + submission_criteria 动态绑定 + 函数运行时 |
+| 对象详情 | 供应链链接硬编码遍历；新发布类型进图谱但详情无通用遍历 | 按链接定义通用遍历 |
+| AI 起草 | **未做**（规则手工录入，provenance 已标注） | 语文→表达式 AI 起草 + 审核队列（第二阶段） |
+| 物化规划器 | **未做**（派生函数实时计算） | 声明式物化/水位/聚合感知路由（第二阶段） |
+| 企业连接器 | **未做**（映射只声明、种子模拟；通知/webhook 只写审计） | 图库/DWS/ERP webhook 实测（第三阶段） |
+| 治理/其他 | 单草稿+发布/回滚，无分支评审 | 分支评审、权限三级+标记、问数、MCP 出口、SDK |
+
+MVP 证明的是闭环本身：**同一套定义**驱动配置面图谱/三联体与用户面工作台/动作/
+审计，配置改完发布即生效，规则真的约束动作，状态重启不丢。接真实数据走连接器
+配置，不改业务代码（连接器本身待建）。
+
+## License
+
+Apache-2.0，见 `LICENSE`（标准全文）。

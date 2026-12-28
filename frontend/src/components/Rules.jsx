@@ -1,0 +1,296 @@
+import React, { useEffect, useState } from 'react';
+import { api, post, ok, errText, clone } from '../api.js';
+import { Badge, Empty, Field, Modal } from './common.jsx';
+
+const KIND_ZH = { validation: '校验规则', decision: '判定规则', derivation: '派生规则' };
+
+export default function Rules({ draftRules, publishedRules, ontology, mutate, notify }) {
+  const [selectedId, setSelectedId] = useState(null);
+  const [newOpen, setNewOpen] = useState(false);
+  useEffect(() => {
+    if (!selectedId && draftRules.length) setSelectedId(draftRules[0].id);
+    if (selectedId && !draftRules.some((r) => r.id === selectedId)) {
+      setSelectedId(draftRules[0]?.id || null);
+    }
+  }, [draftRules, selectedId]);
+
+  const rule = draftRules.find((r) => r.id === selectedId);
+  const published = publishedRules.find((r) => r.id === selectedId);
+
+  return (
+    <div>
+      <p className="hint">
+        每条规则三栏对照：语文原文（人定的制度）｜中文投影（确定性拼句，读到的就是执行的）｜
+        表达式 + 字段绑定（机执行）。编辑进草稿，发布后投影由后端按新表达式重算。
+      </p>
+      <div className="split rules-split">
+        <aside className="detail rule-list">
+          <div className="btn-row spread">
+            <h3>规则（{draftRules.length}）</h3>
+            <button className="btn small primary" onClick={() => setNewOpen(true)}>＋ 新增规则</button>
+          </div>
+          {draftRules.map((r) => (
+            <button key={r.id} className={`list-item${r.id === selectedId ? ' active' : ''}`}
+              onClick={() => setSelectedId(r.id)}>
+              <span className="list-item-title">{r.display_name}</span>
+              <span className="hint"><code>{r.id}</code> · {KIND_ZH[r.kind] || r.kind}
+                {publishedRules.some((p) => p.id === r.id) ? '' : ' · 草稿新增'}</span>
+            </button>
+          ))}
+          {!draftRules.length && <Empty>暂无规则，点「新增规则」建第一条。</Empty>}
+          <ValidateCard notify={notify} />
+        </aside>
+        <div>
+          {rule
+            ? <RuleEditor key={rule.id} rule={rule} published={published}
+                ontology={ontology} mutate={mutate} notify={notify}
+                onDeleted={() => setSelectedId(null)} />
+            : <div className="card"><Empty>← 选择一条规则编辑。</Empty></div>}
+        </div>
+      </div>
+      {newOpen && (
+        <NewRuleModal draftRules={draftRules} mutate={mutate}
+          onClose={() => setNewOpen(false)}
+          onCreated={(id) => { setNewOpen(false); setSelectedId(id); }} />
+      )}
+    </div>
+  );
+}
+
+function RuleEditor({ rule, published, ontology, mutate, notify, onDeleted }) {
+  const [form, setForm] = useState(() => clone(rule));
+  const [ctxText, setCtxText] = useState(() =>
+    JSON.stringify(rule.tests?.[0]?.input ?? {}, null, 2));
+  const [tryOut, setTryOut] = useState(null);
+  const [validateOut, setValidateOut] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const dirty = JSON.stringify(form) !== JSON.stringify(rule);
+
+  const set = (patch) => setForm((f) => ({ ...f, ...patch }));
+  const setBinding = (i, patch) => setForm((f) => ({
+    ...f, bindings: f.bindings.map((b, j) => (j === i ? { ...b, ...patch } : b)),
+  }));
+
+  const validate = async (expression) => {
+    const res = await post('/api/rules/validate', { expression });
+    if (ok(res)) {
+      setValidateOut(res.data.ok
+        ? { ok: true, text: `✓ 表达式合法（引擎 ${res.data.engine || ''}）` }
+        : { ok: false, text: `✗ 诊断：${(res.data.errors || []).join('；')}` });
+    } else {
+      setValidateOut({ ok: false, text: `✗ 校验请求失败：${errText(res)}` });
+    }
+    return res;
+  };
+
+  const tryRun = async () => {
+    let context;
+    try { context = JSON.parse(ctxText); }
+    catch (e) { setTryOut({ ok: false, text: `上下文 JSON 不合法：${e.message}` }); return; }
+    const res = await post(`/api/rules/${encodeURIComponent(rule.id)}/try`, { context });
+    if (ok(res)) {
+      setTryOut({
+        ok: true,
+        text: `试跑结果：${res.data.result ? '真（命中）' : '假（未命中）'}（引擎 ${res.data.engine || ''}）`
+          + (dirty ? '。注意：试跑执行的是后端已发布版规则，草稿改动发布后才参与试跑。' : ''),
+      });
+    } else {
+      setTryOut({ ok: false, text: `✗ 试跑失败：${errText(res)}` });
+    }
+  };
+
+  const save = async () => {
+    if (!form.display_name?.trim() || !form.prose_zh?.trim() || !form.expression?.trim()) {
+      notify('显示名、语文原文、表达式都不能为空。', 'err'); return;
+    }
+    setBusy(true);
+    const done = await mutate(
+      { method: 'PUT', path: `/api/draft/rules/${encodeURIComponent(rule.id)}`, body: { rule: form } },
+      (draft) => {
+        const i = draft.rules.findIndex((r) => r.id === rule.id);
+        if (i >= 0) draft.rules[i] = clone(form);
+      },
+      `规则「${form.display_name}」已保存到草稿`,
+    );
+    setBusy(false);
+  };
+
+  const remove = async () => {
+    if (!window.confirm(`删除规则「${rule.display_name}」（${rule.id}）？删除只进草稿，发布后生效。`)) return;
+    const done = await mutate(
+      { method: 'DELETE', path: `/api/draft/rules/${encodeURIComponent(rule.id)}` },
+      (draft) => { draft.rules = draft.rules.filter((r) => r.id !== rule.id); },
+      `规则「${rule.display_name}」已从草稿删除`,
+    );
+    if (done) onDeleted();
+  };
+
+  return (
+    <div className="card">
+      <div className="btn-row spread">
+        <h3>{form.display_name} <code>{rule.id}</code>
+          <Badge tone="blue">{KIND_ZH[form.kind] || form.kind}</Badge>
+          <Badge tone="grey">{published ? `已发布 v${published.version ?? 1}` : '草稿新增，未发布'}</Badge>
+          {dirty && <Badge tone="amber">有未保存改动</Badge>}
+        </h3>
+      </div>
+      <div className="form-grid">
+        <Field label="显示名"><input value={form.display_name || ''}
+          onChange={(e) => set({ display_name: e.target.value })} /></Field>
+        <Field label="规则类型 kind">
+          <select value={form.kind || 'validation'} onChange={(e) => set({ kind: e.target.value })}>
+            {Object.entries(KIND_ZH).map(([v, zh]) => <option key={v} value={v}>{zh}（{v}）</option>)}
+          </select>
+        </Field>
+      </div>
+
+      <div className="three">
+        <div className="col">
+          <h4>① 语文原文（可编辑）</h4>
+          <textarea rows={6} value={form.prose_zh || ''}
+            onChange={(e) => set({ prose_zh: e.target.value })} />
+          <p className="hint">出处：{form.provenance?.source_doc || '—'}<br />
+            起草：{form.provenance?.drafted_by || '—'}</p>
+        </div>
+        <div className="col">
+          <h4>② 中文投影（只读，读到的 = 执行的）</h4>
+          <p className="projection">{published?.projection_zh || '（草稿新增规则尚无投影，发布后由后端按表达式 + 绑定确定性拼句生成。）'}</p>
+          {dirty && published && (
+            <p className="hint">草稿已改动：上方投影对应已发布版表达式；发布后按新表达式重算，若与语文原文对不上，说明表达式写错了。</p>
+          )}
+          <p className="hint">输出：<code>{form.output?.writes || '—'}</code>
+            {form.output?.hit_policy && <> · hit_policy <code>{form.output.hit_policy}</code></>}</p>
+        </div>
+        <div className="col">
+          <h4>③ 表达式（可编辑）</h4>
+          <textarea rows={3} className="mono" value={form.expression || ''}
+            onChange={(e) => set({ expression: e.target.value })} />
+          <div className="btn-row">
+            <button className="btn small" onClick={() => validate(form.expression)}>校验表达式</button>
+          </div>
+          {validateOut && <p className={validateOut.ok ? 'ok-text' : 'err-text'}>{validateOut.text}</p>}
+        </div>
+      </div>
+
+      <h4>字段绑定 bindings（表达式别名 ↔ 本体属性 ↔ 物理列）</h4>
+      <div className="binding-rows">
+        <div className="binding-row binding-head">
+          <span>别名 alias</span><span>中文标签</span><span>对象类型</span><span>属性</span><span>物理列</span><span>类型</span><span />
+        </div>
+        {(form.bindings || []).map((b, i) => (
+          <div className="binding-row" key={i}>
+            <input className="mono" value={b.alias} onChange={(e) => setBinding(i, { alias: e.target.value })} />
+            <input value={b.label_zh || ''} onChange={(e) => setBinding(i, { label_zh: e.target.value })} />
+            <select value={b.object_type || ''} onChange={(e) => setBinding(i, { object_type: e.target.value })}>
+              <option value="">—</option>
+              {ontology.object_types.map((o) => <option key={o.id} value={o.id}>{o.display_name}</option>)}
+            </select>
+            <input value={b.property || ''} onChange={(e) => setBinding(i, { property: e.target.value })} />
+            <input className="mono" value={b.physical || ''} onChange={(e) => setBinding(i, { physical: e.target.value })} />
+            <input value={b.type || ''} onChange={(e) => setBinding(i, { type: e.target.value })} />
+            <button className="icon-btn" title="删除绑定"
+              onClick={() => set({ bindings: form.bindings.filter((_, j) => j !== i) })}>✕</button>
+          </div>
+        ))}
+      </div>
+      <button className="btn small" onClick={() => set({
+        bindings: [...(form.bindings || []),
+          { alias: 'order.field', label_zh: '', object_type: 'purchase_order', property: '', physical: '', type: 'integer' }],
+      })}>＋ 添加绑定</button>
+
+      <h4>试跑</h4>
+      <p className="hint">上下文 JSON（默认取规则自带 tests[0]，可改）。试跑走已发布版规则。</p>
+      <textarea rows={4} className="mono" value={ctxText} onChange={(e) => setCtxText(e.target.value)} />
+      <div className="btn-row">
+        <button className="btn alt" onClick={tryRun}>试跑</button>
+        {tryOut && <span className={tryOut.ok ? 'ok-text' : 'err-text'}>{tryOut.text}</span>}
+      </div>
+      {!!form.tests?.length && (
+        <p className="hint">自带用例 {form.tests.length} 条：
+          {form.tests.map((t, i) => ` #${i + 1} 期望 ${t.expect ? '真' : '假'}`).join('；')}</p>
+      )}
+
+      <div className="btn-row">
+        <button className="btn primary" disabled={busy} onClick={save}>保存到草稿</button>
+        <button className="btn danger" onClick={remove}>删除规则</button>
+      </div>
+    </div>
+  );
+}
+
+function ValidateCard({ notify }) {
+  const [expr, setExpr] = useState('order.reschedule_days <=');
+  const [out, setOut] = useState(null);
+  const run = async () => {
+    const res = await post('/api/rules/validate', { expression: expr });
+    if (ok(res)) {
+      setOut(res.data.ok
+        ? { ok: true, text: `✓ 合法（${res.data.engine || ''}）` }
+        : { ok: false, text: `✗ 诊断：${(res.data.errors || []).join('；')}` });
+    } else {
+      setOut({ ok: false, text: `✗ ${errText(res)}` });
+      notify(`表达式校验失败：${errText(res)}`, 'err');
+    }
+  };
+  return (
+    <div className="validate-card">
+      <h4>任意表达式校验</h4>
+      <input className="mono" value={expr} onChange={(e) => setExpr(e.target.value)}
+        placeholder="order.delay_days > 3" />
+      <div className="btn-row"><button className="btn small" onClick={run}>校验</button></div>
+      {out && <p className={out.ok ? 'ok-text' : 'err-text'}>{out.text}</p>}
+    </div>
+  );
+}
+
+function NewRuleModal({ draftRules, mutate, onClose, onCreated }) {
+  const [form, setForm] = useState({
+    id: '', display_name: '', kind: 'validation',
+    prose_zh: '', expression: 'order.delay_days > 3',
+  });
+  const [busy, setBusy] = useState(false);
+  const create = async () => {
+    const id = form.id.trim();
+    if (!/^[a-z][a-z0-9_]*$/.test(id)) { alert('规则 id 须为 snake_case。'); return; }
+    if (draftRules.some((r) => r.id === id)) { alert(`规则 id 已存在：${id}`); return; }
+    const rule = {
+      id, display_name: form.display_name.trim() || id, kind: form.kind,
+      prose_zh: form.prose_zh.trim(), expression: form.expression.trim(),
+      bindings: [], tests: [], status: 'draft', version: 1,
+      provenance: { source_doc: '（待补出处）', drafted_by: 'manual（Web 界面）' },
+      output: { hit_policy: 'unique', writes: '' },
+    };
+    setBusy(true);
+    const done = await mutate(
+      { method: 'POST', path: '/api/draft/rules', body: { rule } },
+      (draft) => { draft.rules.push(rule); },
+      `规则「${rule.display_name}」已加入草稿，补齐绑定后发布`,
+    );
+    setBusy(false);
+    if (done) onCreated(id);
+  };
+  return (
+    <Modal title="新增规则（草稿）" onClose={onClose} wide>
+      <div className="form-grid">
+        <Field label="id（snake_case）"><input autoFocus value={form.id} placeholder="delay_over_7d"
+          onChange={(e) => setForm({ ...form, id: e.target.value })} /></Field>
+        <Field label="显示名"><input value={form.display_name}
+          onChange={(e) => setForm({ ...form, display_name: e.target.value })} /></Field>
+        <Field label="类型 kind">
+          <select value={form.kind} onChange={(e) => setForm({ ...form, kind: e.target.value })}>
+            {Object.entries(KIND_ZH).map(([v, zh]) => <option key={v} value={v}>{zh}（{v}）</option>)}
+          </select>
+        </Field>
+      </div>
+      <Field label="① 语文原文"><textarea rows={3} value={form.prose_zh}
+        placeholder="制度怎么写的，就怎么录入。"
+        onChange={(e) => setForm({ ...form, prose_zh: e.target.value })} /></Field>
+      <Field label="③ 表达式"><textarea rows={2} className="mono" value={form.expression}
+        onChange={(e) => setForm({ ...form, expression: e.target.value })} /></Field>
+      <div className="btn-row">
+        <button className="btn primary" disabled={busy} onClick={create}>创建到草稿</button>
+        <button className="btn" onClick={onClose}>取消</button>
+      </div>
+    </Modal>
+  );
+}
