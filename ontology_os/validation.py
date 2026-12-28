@@ -176,7 +176,24 @@ def _validate_links(ontology, by_id, errors):
                 if not _is_str(backing.get(field)):
                     errors.append(f"{label} 中间表链接缺 {field}")
             continue
-        if backing.get("from_property") and backing.get("to_property"):
+        if backing.get("from_property") or backing.get("to_property"):
+            if not (backing.get("from_property")
+                    and backing.get("to_property")):
+                errors.append(f"{label} 连接键须成对声明 "
+                              "backing.from_property 与 to_property")
+                continue
+            for side, field in (("from", "from_property"),
+                                ("to", "to_property")):
+                spec = sides.get(side)
+                if not spec or spec["type"] not in by_id:
+                    continue
+                props = {q.get("id") for q in
+                         by_id[spec["type"]].get("properties") or []
+                         if isinstance(q, dict)}
+                if backing[field] not in props:
+                    errors.append(f"{label} 连接键 {field}="
+                                  f"{backing[field]} 不是对象类型 "
+                                  f"{spec['type']} 的属性")
             continue  # 显式连接键，遍历可解析
         if len(sides) < 2:
             continue
@@ -202,6 +219,20 @@ def _validate_links(ontology, by_id, errors):
             errors.append(f"{label} 两侧都没有对方主键同名属性，"
                           "无法推导连接键，须显式声明 "
                           "backing.from_property/to_property")
+
+
+def validate_link_type(link, object_types, existing_links=()):
+    """单条链接校验（草稿保存时提前拦截，口径与发布一致）。
+
+    返回只与该链接相关的错误清单，空 = 可保存。"""
+    by_id = {o["id"]: o for o in object_types or []
+             if isinstance(o, dict) and _is_str(o.get("id"))}
+    ontology = {"link_types": list(existing_links or []) + [link]}
+    errors = []
+    _validate_links(ontology, by_id, errors)
+    link_id = link.get("id") if isinstance(link, dict) else None
+    return [e for e in errors
+            if link_id and (f"链接 {link_id}" in e or f"与 {link_id}）" in e)]
 
 
 def _validate_actions(ontology, by_id, rule_ids, errors):
@@ -302,6 +333,12 @@ def _validate_rules(rules, by_id, errors):
         if not isinstance(tests, list):
             errors.append(f"{label} tests 必须是数组")
             continue
+        expects = {c.get("expect") for c in tests if isinstance(c, dict)}
+        if expects != {True, False}:
+            errors.append(
+                f"{label} 自带样例须至少保留真、假各一条（当前期望集 "
+                f"{sorted(str(e) for e in expects) or '空'}）；删空或只剩单侧"
+                "会绕过发布门禁，请在规则编辑器「自带样例」补齐后重新发布")
         for i, case in enumerate(tests):
             if not isinstance(case, dict) or \
                     not isinstance(case.get("input"), dict) or \
@@ -315,8 +352,10 @@ def _validate_rules(rules, by_id, errors):
                 errors.append(f"{label} 自带样例 #{i + 1} 求值失败：{exc}")
                 continue
             if got != case["expect"]:
-                errors.append(f"{label} 自带样例 #{i + 1} 期望 "
-                              f"{case['expect']}，实际 {got}")
+                errors.append(
+                    f"{label} 自带样例 #{i + 1} 期望 {case['expect']}，实际 {got}"
+                    "；表达式改动后请同步样例：在规则编辑器「自带样例」里"
+                    "改输入/期望，或点「按当前表达式同步期望」后保存草稿再发布")
     return rule_ids
 
 

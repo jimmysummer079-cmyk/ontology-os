@@ -62,6 +62,9 @@ function RuleEditor({ rule, published, ontology, mutate, notify, onDeleted }) {
   const [ctxText, setCtxText] = useState(() =>
     JSON.stringify(rule.tests?.[0]?.input ?? {}, null, 2));
   const [tryOut, setTryOut] = useState(null);
+  const [sampleTexts, setSampleTexts] = useState(() =>
+    (rule.tests || []).map((t) => JSON.stringify(t.input ?? {}, null, 2)));
+  const [syncOut, setSyncOut] = useState(null);
   const [validateOut, setValidateOut] = useState(null);
   const [busy, setBusy] = useState(false);
   const dirty = JSON.stringify(form) !== JSON.stringify(rule);
@@ -99,16 +102,47 @@ function RuleEditor({ rule, published, ontology, mutate, notify, onDeleted }) {
     }
   };
 
+  const setSample = (i, patch) => setForm((f) => ({
+    ...f, tests: (f.tests || []).map((t, j) => (j === i ? { ...t, ...patch } : t)),
+  }));
+  const parseSamples = () => {
+    const tests = [];
+    for (let i = 0; i < (form.tests || []).length; i += 1) {
+      let input;
+      try { input = JSON.parse(sampleTexts[i] || '{}'); }
+      catch (e) { notify(`自带样例 #${i + 1} 输入 JSON 不合法：${e.message}`, 'err'); return null; }
+      tests.push({ input, expect: !!form.tests[i].expect });
+    }
+    return tests;
+  };
+  const syncSamples = async () => {
+    const tests = parseSamples();
+    if (!tests) return;
+    const res = await post('/api/rules/evaluate', {
+      expression: form.expression, contexts: tests.map((t) => t.input),
+    });
+    if (!ok(res)) { setSyncOut({ ok: false, text: `✗ 同步失败：${errText(res)}` }); return; }
+    const synced = tests.map((t, i) => ({ ...t, expect: res.data.results[i] }));
+    set({ tests: synced });
+    const flipped = synced.filter((t, i) => t.expect !== tests[i].expect).length;
+    setSyncOut({ ok: true, text: `已按当前表达式同步 ${synced.length} 条样例期望`
+      + (flipped ? `（${flipped} 条期望被翻转，请确认这正是新规则意图）` : '（期望无变化）')
+      + '；保存草稿后即可发布。' });
+  };
+
   const save = async () => {
     if (!form.display_name?.trim() || !form.prose_zh?.trim() || !form.expression?.trim()) {
       notify('显示名、语文原文、表达式都不能为空。', 'err'); return;
     }
+    const tests = parseSamples();
+    if (!tests) return;
+    const toSave = { ...form, tests };
     setBusy(true);
     const done = await mutate(
-      { method: 'PUT', path: `/api/draft/rules/${encodeURIComponent(rule.id)}`, body: { rule: form } },
+      { method: 'PUT', path: `/api/draft/rules/${encodeURIComponent(rule.id)}`, body: { rule: toSave } },
       (draft) => {
         const i = draft.rules.findIndex((r) => r.id === rule.id);
-        if (i >= 0) draft.rules[i] = clone(form);
+        if (i >= 0) draft.rules[i] = clone(toSave);
       },
       `规则「${form.display_name}」已保存到草稿`,
     );
@@ -205,10 +239,38 @@ function RuleEditor({ rule, published, ontology, mutate, notify, onDeleted }) {
         <button className="btn alt" onClick={tryRun}>试跑</button>
         {tryOut && <span className={tryOut.ok ? 'ok-text' : 'err-text'}>{tryOut.text}</span>}
       </div>
-      {!!form.tests?.length && (
-        <p className="hint">自带用例 {form.tests.length} 条：
-          {form.tests.map((t, i) => ` #${i + 1} 期望 ${t.expect ? '真' : '假'}`).join('；')}</p>
-      )}
+      <h4>自带样例（发布门禁：逐条求值，期望不符拒绝发布）</h4>
+      <p className="hint">每条规则至少保留真、假样例各一条，删空/单侧发布会被拒绝。改了表达式必须同步样例：改输入/期望，或点「按当前表达式同步期望」
+        一键把期望更新为新表达式的实际结果（翻转的期望请确认是新规则意图），保存草稿后再发布。</p>
+      {(form.tests || []).map((t, i) => (
+        <div className="card" key={i}>
+          <div className="btn-row spread">
+            <span>样例 #{i + 1}</span>
+            <label>期望
+              <select value={t.expect ? 'true' : 'false'}
+                onChange={(e) => setSample(i, { expect: e.target.value === 'true' })}>
+                <option value="true">真（命中）</option>
+                <option value="false">假（未命中）</option>
+              </select>
+            </label>
+            <button className="icon-btn" title="删除样例" onClick={() => {
+              set({ tests: form.tests.filter((_, j) => j !== i) });
+              setSampleTexts((texts) => texts.filter((_, j) => j !== i));
+            }}>✕</button>
+          </div>
+          <textarea rows={3} className="mono" value={sampleTexts[i] || ''}
+            onChange={(e) => setSampleTexts((texts) =>
+              texts.map((x, j) => (j === i ? e.target.value : x)))} />
+        </div>
+      ))}
+      <div className="btn-row">
+        <button className="btn small" onClick={() => {
+          set({ tests: [...(form.tests || []), { input: {}, expect: true }] });
+          setSampleTexts((texts) => [...texts, '{}']);
+        }}>＋ 添加样例</button>
+        <button className="btn small" onClick={syncSamples}>按当前表达式同步期望</button>
+        {syncOut && <span className={syncOut.ok ? 'ok-text' : 'err-text'}>{syncOut.text}</span>}
+      </div>
 
       <div className="btn-row">
         <button className="btn primary" disabled={busy} onClick={save}>保存到草稿</button>

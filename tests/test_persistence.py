@@ -109,16 +109,20 @@ class TestDraftPublishRollback(unittest.TestCase):
         self.assertEqual([v["id"] for v in versions], [1, 2])
 
     def test_publish_validation_failure_keeps_published(self):
-        # 链接引用不存在的类型 + 规则表达式残缺：发布应 422 且不切换指针
-        self.store.add_draft_link_type({
-            "id": "po_ghost", "cardinality": "many_to_one",
-            "from": {"type": "purchase_order", "api": "ghost", "display": "幽灵"},
-            "to": {"type": "ghost_type", "api": "pos", "display": "采购订单"}})
+        # 链接引用不存在的类型：保存草稿时即拒绝（Miller P0 校验提前）
+        with self.assertRaises(ValidationError) as cm:
+            self.store.add_draft_link_type({
+                "id": "po_ghost", "cardinality": "many_to_one",
+                "from": {"type": "purchase_order", "api": "ghost",
+                         "display": "幽灵"},
+                "to": {"type": "ghost_type", "api": "pos",
+                       "display": "采购订单"}})
+        self.assertIn("ghost_type", str(cm.exception))
+        # 规则表达式残缺：发布应拒绝且不切换指针
         self.store.add_draft_rule({"id": "broken_rule",
                                    "expression": "order.delay_days >"})
         with self.assertRaises(ValidationError) as cm:
             self.store.publish()
-        self.assertTrue(any("ghost_type" in e for e in cm.exception.errors))
         self.assertTrue(any("broken_rule" in e for e in cm.exception.errors))
         self.assertEqual(self.store.published_version_id, 1)
 

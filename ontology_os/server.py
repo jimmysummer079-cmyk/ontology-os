@@ -15,6 +15,7 @@ API 一览（前端与 tests 都走这组接口）：
   GET  /api/rules                     已发布规则三联体列表（含中文投影）
   POST /api/rules/<id>/try            {context} 规则试跑
   POST /api/rules/validate            {expression} 残缺表达式诊断
+  POST /api/rules/evaluate            {expression, contexts[]} 草稿表达式批量求值（样例同步）
   GET  /api/workbench                 延期订单队列（标记 + derived 派生函数）
   POST /api/actions/<id>              {target_id, params, actor} 执行动作
   GET  /api/audit                     审计日志
@@ -64,7 +65,7 @@ def required_permission(method, path):
         return "reset"
     if path in ("/api/definitions/publish", "/api/definitions/rollback"):
         return "publish"
-    if path.startswith("/api/draft"):
+    if path.startswith("/api/draft") or path == "/api/rules/evaluate":
         return "config"  # 草稿含未发布定义，读也要 config；viewer 只读已发布
     if path.startswith("/api/actions/"):
         return "action"
@@ -225,6 +226,37 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(tree)
             if path == "/api/rules/validate":
                 return self._json(rule_engine.validate(body.get("expression", "")))
+            if path == "/api/rules/evaluate":
+                # 草稿表达式批量求值：供界面「按当前表达式同步样例期望」，
+                # 不读已发布规则、不改任何数据；表达式仍走受限求值器。
+                expression = body.get("expression", "")
+                if not isinstance(expression, str) or len(expression) > 2000:
+                    raise ActionRejected("expression 必须是字符串且不超过 2000 字符")
+                contexts = body.get("contexts") or []
+                if not isinstance(contexts, list) or len(contexts) > 50:
+                    raise ActionRejected("contexts 必须是数组且不超过 50 条")
+
+                def _check_ctx(value, depth):
+                    # 与 try_rule 同口径：限深度、只允许标量叶子
+                    if depth > 3:
+                        raise ActionRejected("context 嵌套过深（上限 3 层）")
+                    if isinstance(value, dict):
+                        for v in value.values():
+                            _check_ctx(v, depth + 1)
+                    elif not isinstance(value, (str, int, float, bool)) \
+                            and value is not None:
+                        raise ActionRejected("context 只允许标量叶子")
+
+                results = []
+                for ctx in contexts:
+                    if not isinstance(ctx, dict):
+                        raise ActionRejected("每条 context 必须是对象")
+                    if len(json.dumps(ctx)) > 4096:
+                        raise ActionRejected("每条 context 不超过 4KB")
+                    _check_ctx(ctx, 0)
+                    results.append(bool(rule_engine.evaluate(expression, ctx)))
+                return self._json({"results": results,
+                                   "engine": rule_engine.ENGINE})
             if path.startswith("/api/rules/") and path.endswith("/try"):
                 rule_id = unquote(path.split("/")[3])
                 return self._json(STORE.try_rule(rule_id, body.get("context") or {}))

@@ -525,13 +525,42 @@ function LinkModal({ draft, ontology, mutate, onClose, onCreated }) {
   const [form, setForm] = useState(clone(draft));
   const [busy, setBusy] = useState(false);
   const nameOf = (t) => ontology.object_types.find((o) => o.id === t)?.display_name || t;
+  const typeOf = (t) => ontology.object_types.find((o) => o.id === t);
+  const propsOf = (t) => typeOf(t)?.properties || [];
+  // 连接键推导状态：与后端校验同一口径，保存前先告诉用户要不要补
+  const joinHint = (() => {
+    if (form.backing.kind === 'join_table') {
+      return form.backing.table && form.backing.from_column && form.backing.to_column
+        ? '中间表与两端列已齐，可保存。'
+        : '中间表链接须填中间表名与两端列（from_column / to_column），缺一保存会被拒绝。';
+    }
+    if (form.backing.from_property && form.backing.to_property) return '已显式声明连接键，可保存。';
+    if (form.backing.from_property || form.backing.to_property) return '连接键须成对选择两端属性，只选一端保存会被拒绝。';
+    const from = typeOf(form.from.type); const to = typeOf(form.to.type);
+    if (!from || !to) return '';
+    const fromHas = propsOf(from.id).some((q) => q.id === to.primary_key);
+    const toHas = propsOf(to.id).some((q) => q.id === from.primary_key);
+    if (from.id === to.id) return '自链接无法自动推导连接键，请在下方选两端连接键属性。';
+    if (fromHas && toHas) return '两侧都有对方主键同名属性，连接键歧义，请在下方选两端连接键属性。';
+    if (!fromHas && !toHas) return '两侧都没有对方主键同名属性，无法自动推导，请在下方选两端连接键属性。';
+    return '连接键可自动推导（外键侧带对方主键同名属性），下方可留空。';
+  })();
   const create = async () => {
     if (!/^[a-z][a-z0-9_]*$/.test(form.id.trim())) { alert('链接 id 须为 snake_case。'); return; }
     if (ontology.link_types.some((l) => l.id === form.id.trim())) { alert(`链接 id 已存在：${form.id}`); return; }
     const link = clone(form);
     link.id = link.id.trim();
-    if (link.backing.kind === 'foreign_key') delete link.backing.table;
-    else delete link.backing.column;
+    if (link.backing.kind === 'foreign_key') {
+      delete link.backing.table;
+      delete link.backing.from_column;
+      delete link.backing.to_column;
+      if (!link.backing.from_property) delete link.backing.from_property;
+      if (!link.backing.to_property) delete link.backing.to_property;
+    } else {
+      delete link.backing.column;
+      delete link.backing.from_property;
+      delete link.backing.to_property;
+    }
     setBusy(true);
     const done = await mutate(
       { method: 'POST', path: '/api/draft/link-types', body: { link_type: link } },
@@ -574,6 +603,38 @@ function LinkModal({ draft, ontology, mutate, onClose, onCreated }) {
           : <Field label="中间表 table"><input value={form.backing.table || ''} placeholder="erp_allocation"
               onChange={(e) => setForm({ ...form, backing: { ...form.backing, table: e.target.value } })} /></Field>}
       </div>
+      {form.backing.kind === 'foreign_key' ? (
+        <div className="form-grid">
+          <Field label={`${nameOf(form.from.type)} 连接键属性 from_property`}>
+            <select value={form.backing.from_property || ''}
+              onChange={(e) => setForm({ ...form, backing: { ...form.backing, from_property: e.target.value } })}>
+              <option value="">（留空自动推导）</option>
+              {propsOf(form.from.type).map((q) => (
+                <option key={q.id} value={q.id}>{q.display_name || q.id}（{q.id}）</option>))}
+            </select>
+          </Field>
+          <Field label={`${nameOf(form.to.type)} 连接键属性 to_property`}>
+            <select value={form.backing.to_property || ''}
+              onChange={(e) => setForm({ ...form, backing: { ...form.backing, to_property: e.target.value } })}>
+              <option value="">（留空自动推导）</option>
+              {propsOf(form.to.type).map((q) => (
+                <option key={q.id} value={q.id}>{q.display_name || q.id}（{q.id}）</option>))}
+            </select>
+          </Field>
+        </div>
+      ) : (
+        <div className="form-grid">
+          <Field label={`${nameOf(form.from.type)} 侧列 from_column`}>
+            <input value={form.backing.from_column || ''} placeholder="po_no"
+              onChange={(e) => setForm({ ...form, backing: { ...form.backing, from_column: e.target.value } })} />
+          </Field>
+          <Field label={`${nameOf(form.to.type)} 侧列 to_column`}>
+            <input value={form.backing.to_column || ''} placeholder="so_no"
+              onChange={(e) => setForm({ ...form, backing: { ...form.backing, to_column: e.target.value } })} />
+          </Field>
+        </div>
+      )}
+      {joinHint && <p className="hint">{joinHint}</p>}
       <div className="btn-row">
         <button className="btn primary" disabled={busy} onClick={create}>创建到草稿</button>
         <button className="btn" onClick={onClose}>取消</button>

@@ -36,7 +36,9 @@ class TestSubmissionCriteriaDynamic(unittest.TestCase):
                           "label_zh": "采购订单.催交次数",
                           "object_type": "purchase_order",
                           "property": "expedite_count", "type": "integer"}],
-            "kind": "validation", "status": "published"})
+            "kind": "validation", "status": "published",
+            "tests": [{"input": {"order": {"expedite_count": 0}}, "expect": True},
+                      {"input": {"order": {"expedite_count": 1}}, "expect": False}]})
         action = draft_action(self.store, "expedite_po")
         publish_action(self.store, "expedite_po",
                        submission_criteria=action["submission_criteria"]
@@ -66,7 +68,9 @@ class TestSubmissionCriteriaDynamic(unittest.TestCase):
             "bindings": [{"alias": "supplier.tier", "label_zh": "供应商.等级",
                           "object_type": "supplier", "property": "tier",
                           "type": "enum"}],
-            "kind": "validation", "status": "published"})
+            "kind": "validation", "status": "published",
+            "tests": [{"input": {"supplier": {"tier": "A"}}, "expect": True},
+                      {"input": {"supplier": {"tier": "B"}}, "expect": False}]})
         action = draft_action(self.store, "expedite_po")
         publish_action(self.store, "expedite_po",
                        submission_criteria=action["submission_criteria"]

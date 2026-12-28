@@ -28,7 +28,7 @@ from pathlib import Path
 
 from . import functions, rules as rule_engine, traversal
 from .db import Database, now_iso
-from .validation import validate_definitions
+from .validation import validate_definitions, validate_link_type
 
 EXAMPLE_DIR = Path(__file__).resolve().parent.parent / "examples" / "supply-chain"
 
@@ -414,6 +414,17 @@ class Store:
             link = self._normalize_link_type(link_type)
             if any(l["id"] == link["id"] for l in self._draft_ontology["link_types"]):
                 raise ValidationError(f"链接类型 id 重复：{link['id']}")
+            # 校验提前到保存草稿（Miller P0）：连接键问题当场拒绝并给
+            # 补救提示，不拖到发布才报错。
+            errors = validate_link_type(
+                link, self._draft_ontology.get("object_types"),
+                self._draft_ontology.get("link_types"))
+            if errors:
+                raise ValidationError(
+                    "链接未保存：" + "；".join(errors)
+                    + "。补救：在新建链接弹窗补齐连接键字段"
+                      "（foreign_key 选两端连接键属性，join_table 填"
+                      "中间表与两端列）后重试。")
             self._draft_ontology["link_types"].append(link)
             self._save_draft()
             return {"ok": True, "link_type": copy.deepcopy(link),
