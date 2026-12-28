@@ -17,6 +17,7 @@ import ObjectSets from './components/ObjectSets.jsx';
 import Audit from './components/Audit.jsx';
 import GlobalSearch from './components/GlobalSearch.jsx';
 import CsvImport from './components/CsvImport.jsx';
+import Walkthrough from './components/Walkthrough.jsx';
 
 const TABS = [
   { id: 'graph', group: '配置面', label: '本体图谱' },
@@ -49,6 +50,7 @@ export default function App() {
   const [versionsOpen, setVersionsOpen] = useState(false);
   const [userRefreshKey, setUserRefreshKey] = useState(0);
   const [objectJump, setObjectJump] = useState(null);
+  const [walkthroughSignal, setWalkthroughSignal] = useState(0);
   const toastSeq = useRef(0);
 
   const notify = useCallback((text, tone = 'ok') => {
@@ -182,6 +184,8 @@ export default function App() {
         </div>
         <GlobalSearch onOpenObject={openObject} />
         <div className="header-actions">
+          <button className="btn"
+            onClick={() => setWalkthroughSignal((n) => n + 1)}>5分钟走查</button>
           <button className="btn" onClick={() => setVersionsOpen(true)}>版本历史 / 回滚</button>
           <button className="btn primary" onClick={() => setPublishOpen(true)}>
             发布草稿{draftDirty ? '（有变更）' : ''}
@@ -264,6 +268,8 @@ export default function App() {
           </>
         )}
       </main>
+
+      <Walkthrough onGo={setTab} openSignal={walkthroughSignal} />
 
       <div className="toasts" aria-live="polite">
         {toasts.map((t) => <div key={t.id} className={`toast ${t.tone}`}>{t.text}</div>)}
