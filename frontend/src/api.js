@@ -1,8 +1,18 @@
 // API 层：所有请求走相对路径，由 Python 后端同源托管。
 // api() 永不抛错：网络失败返回 {status:0, data:{error}}，调用方统一展示可见错误。
+// 带 ?token= 打开时存入 localStorage 并清掉地址栏参数，方便隧道/域名部署分发登录链接。
+try {
+  const q = new URLSearchParams(location.search);
+  if (q.get('token')) {
+    localStorage.setItem('ontology_os_token', q.get('token'));
+    q.delete('token');
+    history.replaceState(null, '', location.pathname + (q.toString() ? `?${q}` : ''));
+  }
+} catch { /* 非浏览器环境忽略 */ }
+
 export async function api(path, opts = {}) {
   try {
-    // 鉴权 token（P0-1）：部署方在 localStorage 注入 ontology_os_token；
+    // 鉴权 token（P0-1）：localStorage 的 ontology_os_token；
     // 回环演示模式无令牌也可跑。actor 由服务端身份决定，前端不自报。
     const token = localStorage.getItem('ontology_os_token');
     const r = await fetch(path, {
