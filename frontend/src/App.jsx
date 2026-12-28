@@ -170,6 +170,9 @@ export default function App() {
           <h1>ontology-os <span className="v">企业本体系统</span></h1>
           <p className="sub">
             样例：供应商交付延期处置（数据全部虚构）·
+            {health?.scenario_date && (
+              <>演示场景日期：<b>{health.scenario_date}</b>（样例数据时间点，非实时）· </>
+            )}
             规则引擎：<b>{health?.rule_engine || published?.ontology?.rule_engine || '…'}</b> ·
             本体：<b>{health?.ontology || published?.ontology?.name || '…'}</b> ·
             已发布版本：<b>{publishedVersionId ?? '（后端未提供）'}</b>

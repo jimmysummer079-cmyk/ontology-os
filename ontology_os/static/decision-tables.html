@@ -9,37 +9,109 @@ table{border-collapse:collapse;margin:1rem 0}
 th,td{border:1px solid #c9ced6;padding:.45rem .8rem;text-align:left}
 tr.hit{background:#e7f6e7;font-weight:600}
 label{margin-right:1rem} input,select{padding:.3rem}
+#warnings{color:#9a6700} #error{color:#b3261e;font-weight:600}
 </style>
 </head>
 <body>
 <h1>决策表试跑：供应商交付延期处置分级</h1>
-<p>命中策略 first：首行命中即停。改输入即时看命中行（与
-<code>ontology_os/decision_tables.py</code> 同语义的演示页）。</p>
+<p>表定义与命中判定都走后端接口（<code>GET /api/decision-tables/demo</code>、
+<code>POST /api/decision-tables/try</code>），调用
+<code>ontology_os/decision_tables.py</code> 引擎；本页不做本地判定。</p>
 <label>采购订单.延期天数 <input id="delay" type="number" value="5"></label>
 <label>供应商.等级
   <select id="tier"><option>A</option><option>B</option><option>C</option></select>
 </label>
-<table>
-<tr><th>行</th><th>延期天数</th><th>供应商等级</th><th>处置动作</th><th>说明</th></tr>
-<tr id="r1"><td>r1</td><td>&gt; 3</td><td>== 'A'</td><td>escalate（升级）</td><td>A 级供应商延期超 3 天须升级</td></tr>
-<tr id="r2"><td>r2</td><td>&gt; 7</td><td>任意</td><td>reschedule_review（复核改期）</td><td>延期超 7 天复核改期</td></tr>
-<tr id="r3"><td>r3</td><td>任意</td><td>任意</td><td>watch（观察）</td><td>其余观察</td></tr>
-</table>
+<label>命中策略
+  <select id="policy">
+    <option value="first">first（首行命中即停）</option>
+    <option value="collect">collect（收集全部命中行）</option>
+  </select>
+</label>
+<div id="table-wrap"></div>
 <p id="out"></p>
+<p id="warnings"></p>
+<p id="error"></p>
 <script>
-function run(){
-  var d=Number(document.getElementById('delay').value);
-  var t=document.getElementById('tier').value;
-  var hit = (d>3 && t==='A') ? 'r1' : (d>7 ? 'r2' : 'r3');
-  ['r1','r2','r3'].forEach(function(id){
-    document.getElementById(id).className = id===hit ? 'hit' : '';
+function esc(s){
+  return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){
+    return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];
   });
-  document.getElementById('out').textContent =
-    '命中行：'+hit+'（延期 '+d+' 天，供应商等级 '+t+'）';
 }
-document.getElementById('delay').addEventListener('input',run);
-document.getElementById('tier').addEventListener('change',run);
-run();
+function showError(msg){
+  document.getElementById('error').textContent = msg ? ('接口错误：' + msg) : '';
+  if (msg) {
+    document.getElementById('out').textContent = '';
+    document.getElementById('warnings').textContent = '';
+    document.querySelectorAll('tr.hit').forEach(function(tr){ tr.className = ''; });
+  }
+}
+async function fetchJson(url, options){
+  var resp = await fetch(url, options);
+  var data = await resp.json().catch(function(){ return {}; });
+  if (!resp.ok) throw new Error(data.error || ('HTTP ' + resp.status));
+  return data;
+}
+function renderTable(table){
+  var head = '<tr><th>行</th>' +
+    table.condition_columns.map(function(c){ return '<th>' + esc(c.label_zh || c.alias) + '</th>'; }).join('') +
+    table.action_columns.map(function(c){ return '<th>' + esc(c.label_zh || c.name) + '</th>'; }).join('') +
+    '<th>说明</th></tr>';
+  var rows = table.rows.map(function(row){
+    return '<tr id="row-' + esc(row.id) + '"><td>' + esc(row.id) + '</td>' +
+      row.conditions.map(function(c){ return '<td>' + esc(c || '任意') + '</td>'; }).join('') +
+      row.actions.map(function(a){ return '<td>' + esc(typeof a === 'object' ? JSON.stringify(a) : a) + '</td>'; }).join('') +
+      '<td>' + esc(row.prose_zh || '') + '</td></tr>';
+  }).join('');
+  document.getElementById('table-wrap').innerHTML = '<table>' + head + rows + '</table>';
+}
+async function run(){
+  try {
+    var data = await fetchJson('/api/decision-tables/try', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        hit_policy: document.getElementById('policy').value,
+        context: {
+          order: {delay_days: Number(document.getElementById('delay').value)},
+          supplier: {tier: document.getElementById('tier').value}
+        }
+      })
+    });
+    showError('');
+    document.querySelectorAll('#table-wrap tr').forEach(function(tr){ tr.className = ''; });
+    (data.hit_rows || []).forEach(function(id){
+      var tr = document.getElementById('row-' + id);
+      if (tr) tr.className = 'hit';
+    });
+    document.getElementById('out').textContent = data.explanation_zh || '';
+    document.getElementById('warnings').textContent =
+      (data.warnings && data.warnings.length)
+        ? '警告：' + data.warnings.join('；') : '';
+  } catch (e) {
+    showError(e.message);
+  }
+}
+async function init(){
+  try {
+    var demo = await fetchJson('/api/decision-tables/demo');
+    renderTable(demo.table);
+    if (demo.table.hit_policy) document.getElementById('policy').value = demo.table.hit_policy;
+    if (demo.context && demo.context.order) {
+      document.getElementById('delay').value = demo.context.order.delay_days;
+    }
+    if (demo.context && demo.context.supplier) {
+      document.getElementById('tier').value = demo.context.supplier.tier;
+    }
+    await run();
+  } catch (e) {
+    showError(e.message);
+  }
+}
+['delay', 'tier', 'policy'].forEach(function(id){
+  document.getElementById(id).addEventListener('input', run);
+  document.getElementById(id).addEventListener('change', run);
+});
+init();
 </script>
 </body>
 </html>

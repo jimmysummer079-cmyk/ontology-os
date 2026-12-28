@@ -17,6 +17,9 @@ API 一览（前端与 tests 都走这组接口）：
   POST /api/rules/<id>/try            {context} 规则试跑
   POST /api/rules/validate            {expression} 残缺表达式诊断
   POST /api/rules/evaluate            {expression, contexts[]} 草稿表达式批量求值（样例同步）
+  GET  /api/decision-tables/demo      决策表演示表 + 中文投影 + warning
+  POST /api/decision-tables/try       {context, hit_policy} 演示表试跑（read）
+  POST /api/decision-tables/evaluate  {table, context} 任意表试跑（config）
   POST /api/ask                       {question} 智能问数：规则解析+带出处回答
   GET  /api/workbench                 延期订单队列（标记 + derived 派生函数）
   GET  /api/equipment-maintenance     设备维护故障队列（样例②种子版）
@@ -59,13 +62,14 @@ API 一览（前端与 tests 都走这组接口）：
   POST /api/definitions/rollback      {version_id} 指针切回历史版本
 """
 
+import copy
 import json
 import mimetypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import rules as rule_engine, traversal
+from . import decision_tables, rules as rule_engine, traversal
 from .auth import (AuthDenied, demo_identity, is_loopback,
                    registry_from_env, resolve_startup_auth)
 from .store import ActionRejected, NotFoundError, Store, ValidationError
@@ -92,8 +96,9 @@ def required_permission(method, path):
         return "publish"
     if path.startswith("/api/csv-import"):
         return "config"  # 导入是配置面写操作，预览含待导入数据同口径
-    if path.startswith("/api/draft") or path == "/api/rules/evaluate":
-        return "config"  # 草稿含未发布定义，读也要 config；viewer 只读已发布
+    if path.startswith("/api/draft") or path in (
+            "/api/rules/evaluate", "/api/decision-tables/evaluate"):
+        return "config"  # 草稿/任意表达式求值要 config；viewer 只读已发布与演示表
     if path.startswith("/api/actions/"):
         return "action"
     if path == "/api/inventory-balance/transfers":
@@ -117,6 +122,59 @@ def _unwrap(body, key):
     if isinstance(body, dict) and isinstance(body.get(key), dict):
         return body[key]
     return body
+
+
+def _check_try_context(context):
+    """决策表试跑 context 限制，与 /api/rules/evaluate 同口径。"""
+    if not isinstance(context, dict):
+        raise ActionRejected("context 必须是对象")
+    if len(json.dumps(context)) > 4096:
+        raise ActionRejected("context 不超过 4KB")
+
+    def _check(value, depth):
+        if depth > 3:
+            raise ActionRejected("context 嵌套过深（上限 3 层）")
+        if isinstance(value, dict):
+            for v in value.values():
+                _check(v, depth + 1)
+        elif not isinstance(value, (str, int, float, bool)) and value is not None:
+            raise ActionRejected("context 只允许标量叶子")
+
+    _check(context, 0)
+    return context
+
+
+def _check_table_limits(table):
+    """任意表试跑的体积上限，防超大表拖垮服务（行/列/单元格/总字节）。"""
+    if not isinstance(table, dict):
+        raise ActionRejected("table 必须是对象")
+    if len(json.dumps(table, ensure_ascii=False)) > 65536:
+        raise ActionRejected("table 不超过 64KB")
+    rows = table.get("rows") or []
+    cond_cols = table.get("condition_columns") or []
+    act_cols = table.get("action_columns") or []
+    if not isinstance(rows, list) or len(rows) > 100:
+        raise ActionRejected("rows 必须是数组且不超过 100 行")
+    if not isinstance(cond_cols, list) or len(cond_cols) > 20:
+        raise ActionRejected("condition_columns 必须是数组且不超过 20 列")
+    if not isinstance(act_cols, list) or len(act_cols) > 20:
+        raise ActionRejected("action_columns 必须是数组且不超过 20 列")
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ActionRejected("rows 每行必须是对象")
+        for cell in (row.get("conditions") or []) + (row.get("actions") or []):
+            if isinstance(cell, str) and len(cell) > 1000:
+                raise ActionRejected("单元格不超过 1000 字符")
+    return table
+
+
+def _evaluate_decision_table(table, context):
+    _check_table_limits(table)
+    _check_try_context(context)
+    try:
+        return decision_tables.evaluate_table(table, context)
+    except decision_tables.DecisionTableError as exc:
+        raise ActionRejected(str(exc)) from exc
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -223,6 +281,7 @@ class Handler(BaseHTTPRequestHandler):
                     "ok": True, "rule_engine": rule_engine.ENGINE,
                     "ontology": STORE.ontology["name"],
                     "published_version_id": STORE.published_version_id,
+                    "scenario_date": STORE.scenario_date,
                     "db": STORE.db_kind, "db_kind": STORE.db_kind,
                     "auth": "demo-loopback" if DEMO_MODE else "token"})
             if path == "/api/ontology":
@@ -247,6 +306,14 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/rules":
                 return self._json({"rules": [STORE.rule_view(r) for r in STORE.rules],
                                    "engine": rule_engine.ENGINE})
+            if path == "/api/decision-tables/demo":
+                table = copy.deepcopy(decision_tables.DEMO_TABLE)
+                diag = decision_tables.validate_table(table)
+                return self._json({
+                    "table": table,
+                    "context": copy.deepcopy(decision_tables.DEMO_CONTEXT),
+                    "projection_zh": decision_tables.table_projection_zh(table),
+                    "warnings": diag["warnings"]})
             if path == "/api/workbench":
                 return self._json(STORE.workbench())
             if path == "/api/equipment-maintenance":
@@ -336,6 +403,24 @@ class Handler(BaseHTTPRequestHandler):
                     results.append(bool(rule_engine.evaluate(expression, ctx)))
                 return self._json({"results": results,
                                    "engine": rule_engine.ENGINE})
+            if path == "/api/decision-tables/try":
+                # 演示表试跑（read）：表是内置样例，只接受 context 与命中策略覆盖
+                hit_policy = body.get("hit_policy")
+                if hit_policy is not None and hit_policy not in ("first", "collect"):
+                    raise ActionRejected(
+                        f"hit_policy 只支持 first/collect，收到 {hit_policy!r}")
+                table = copy.deepcopy(decision_tables.DEMO_TABLE)
+                if hit_policy is not None:
+                    table["hit_policy"] = hit_policy
+                context = body.get("context")
+                if context is None:
+                    context = copy.deepcopy(decision_tables.DEMO_CONTEXT)
+                return self._json(_evaluate_decision_table(table, context))
+            if path == "/api/decision-tables/evaluate":
+                # 任意表试跑（config，见 required_permission）：表内含表达式，
+                # 与草稿表达式求值同口径，不给 viewer。
+                return self._json(_evaluate_decision_table(
+                    body.get("table"), body.get("context") or {}))
             if path.startswith("/api/rules/") and path.endswith("/try"):
                 rule_id = unquote(path.split("/")[3])
                 draft_rule = body.get("draft_rule")
@@ -475,7 +560,15 @@ def serve(host="127.0.0.1", port=8765, db_path=None):
     if db_path is not None:
         STORE.close()
         STORE = Store(db_path)
-    server = ThreadingHTTPServer((host, port), Handler)
+    try:
+        server = ThreadingHTTPServer((host, port), Handler)
+    except OSError as exc:
+        # 演示现场最常见的启动卡点：端口已被占用。给人话提示，别抛 traceback。
+        raise SystemExit(
+            f"启动失败：{host}:{port} 无法监听（{exc.strerror or exc}）。"
+            f"多半是端口已被占用（已有实例在跑？），"
+            f"换个端口再试：python3 -m ontology_os serve --port {port + 1}"
+        ) from exc
     print(f"ontology-os MVP 已启动：http://{host}:{port}/"
           f"（规则引擎：{rule_engine.ENGINE}，已发布定义 "
           f"v{STORE.published_version_id}，DB：{STORE.db_kind}，"

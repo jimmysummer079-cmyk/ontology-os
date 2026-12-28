@@ -59,6 +59,14 @@ class AskTest(unittest.TestCase):
         self.assertEqual(r["parsed"]["object_type"], "customer_order")
         self.assertEqual(r["value"], 2)
 
+    def test_most_delayed_order_names_the_object(self):
+        # 演示现场最自然的问法：不能误答成计数，要报出是哪张单
+        r = self.store.ask("延期最严重的订单是哪张？")
+        self.assertTrue(r["understood"])
+        self.assertEqual(r["parsed"]["aggregation"], "max")
+        self.assertEqual(r["value"], 9)
+        self.assertIn("PO-2026-003", r["answer"])
+
     def test_unknown_says_so_with_examples(self):
         r = self.store.ask("今天天气怎么样")
         self.assertFalse(r["understood"])

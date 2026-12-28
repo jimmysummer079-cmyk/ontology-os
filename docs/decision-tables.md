@@ -42,7 +42,25 @@ evaluate_table(DEMO_TABLE, DEMO_CONTEXT)
 
 演示入口：`python3 -m ontology_os.decision_tables`；
 界面入口：服务启动后打开 `/static/decision-tables.html`
-（样例表试跑页，改延期天数/供应商等级即时看命中行）。
+（样例表试跑页，改延期天数/供应商等级/命中策略即时看命中行）。
+
+## 后端接口
+
+试跑页走后端接口判定，页面本身不做本地判定：
+
+| 接口 | 权限 | 说明 |
+|---|---|---|
+| `GET /api/decision-tables/demo` | read | 演示表定义 + 默认 context + 逐行中文投影 + warning |
+| `POST /api/decision-tables/try` `{context, hit_policy}` | read | 演示表试跑；`hit_policy` 只接受 `first`/`collect`，非法值 422 |
+| `POST /api/decision-tables/evaluate` `{table, context}` | config | 任意表试跑；表内含表达式，与草稿表达式求值同口径，viewer 被拒 |
+
+响应含 `hit_policy`、`hit_rows`、`results`、`hits`（每行
+`row_id`/`prose_zh`/`projection_zh`/`result`/`explanation_zh`）、
+总 `explanation_zh`（无命中时明说落在规则空洞）、逐行
+`projection_zh` 与 `warnings`（不可达行、规则空洞）。
+`evaluate` 对表本身有体积上限：不超过 100 行、条件/动作各不超过
+20 列、单元格不超过 1000 字符、整表不超过 64KB；`context` 与
+`/api/rules/evaluate` 同口径（不超过 4KB、嵌套不超过 3 层、标量叶子）。
 
 ## 未含（后续阶段）
 

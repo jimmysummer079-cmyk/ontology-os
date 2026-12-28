@@ -29,6 +29,16 @@ function ObjectNode({ data, selected }) {
         {data.readonly && <Badge tone="grey">只读</Badge>}
       </div>
       <div className="rf-node-sub"><code>{data.id}</code> · 主键 {data.primary_key} · {data.propCount} 属性</div>
+      {(data.ruleCount > 0 || data.actionCount > 0) && (
+        <button type="button" className="attach-badge nodrag"
+          title={data.attachExpanded ? '点击折叠规则/动作节点' : '点击展开规则/动作节点'}
+          onClick={(e) => { e.stopPropagation(); data.onToggleAttach?.(data.id); }}>
+          {data.ruleCount > 0 && <>规则 ×{data.ruleCount}</>}
+          {data.ruleCount > 0 && data.actionCount > 0 && ' · '}
+          {data.actionCount > 0 && <>动作 ×{data.actionCount}</>}
+          {' '}{data.attachExpanded ? '▾ 收起' : '▸ 展开'}
+        </button>
+      )}
       <Handle type="source" position={Position.Right} id="sr" />
       <Handle type="source" position={Position.Bottom} id="sb" />
     </div>
@@ -58,8 +68,19 @@ const nodeTypes = { object: ObjectNode, small: SmallNode, table: TableNode };
 export default function Graph({ ontology, rules, mutate, notify, onOpenRules, onOpenActions }) {
   const [positions, setPositions] = useState({});
   const [showTables, setShowTables] = useState(false);
-  const [showActions, setShowActions] = useState(true);
-  const [showRules, setShowRules] = useState(true);
+  // 默认只显示对象节点与链接，规则/动作折叠成对象节点上的计数标记，
+  // 点标记按对象展开；工具栏勾选则全部展开。首屏 fitView 才看得清。
+  const [showActions, setShowActions] = useState(false);
+  const [showRules, setShowRules] = useState(false);
+  const [expandedAttach, setExpandedAttach] = useState(() => new Set());
+  const toggleAttach = useCallback((objectId) => {
+    setExpandedAttach((prev) => {
+      const next = new Set(prev);
+      if (next.has(objectId)) next.delete(objectId);
+      else next.add(objectId);
+      return next;
+    });
+  }, []);
   const [selected, setSelected] = useState(null); // {kind:'object'|'link'|'table'|'action'|'rule', id}
   const [newObjectOpen, setNewObjectOpen] = useState(false);
   const [linkDraft, setLinkDraft] = useState(null); // onConnect 后弹窗填链接
@@ -83,18 +104,34 @@ export default function Graph({ ontology, rules, mutate, notify, onOpenRules, on
   const nodes = useMemo(() => {
     const list = [];
     const objPos = {};
+    const ruleCounts = {};
+    for (const r of rules) {
+      const t = ruleTarget(r);
+      if (t) ruleCounts[t] = (ruleCounts[t] || 0) + 1;
+    }
+    const actionCounts = {};
+    for (const a of ontology.action_types) {
+      actionCounts[a.target_type] = (actionCounts[a.target_type] || 0) + 1;
+    }
     ontology.object_types.forEach((ot, i) => {
       const p = posOf(ot.id, i);
       objPos[ot.id] = p;
       list.push({
         id: `obj:${ot.id}`, type: 'object', position: p, deletable: false,
         selected: selected?.kind === 'object' && selected.id === ot.id,
-        data: { ...ot, propCount: ot.properties?.length || 0 },
+        data: {
+          ...ot, propCount: ot.properties?.length || 0,
+          ruleCount: ruleCounts[ot.id] || 0,
+          actionCount: actionCounts[ot.id] || 0,
+          attachExpanded: showRules || showActions || expandedAttach.has(ot.id),
+          onToggleAttach: toggleAttach,
+        },
       });
     });
-    if (showActions) {
+    {
       const perTarget = {};
       for (const a of ontology.action_types) {
+        if (!showActions && !expandedAttach.has(a.target_type)) continue;
         const base = objPos[a.target_type];
         if (!base) continue;
         const k = (perTarget[a.target_type] = (perTarget[a.target_type] || 0) + 1) - 1;
@@ -106,10 +143,11 @@ export default function Graph({ ontology, rules, mutate, notify, onOpenRules, on
         });
       }
     }
-    if (showRules) {
+    {
       const perTarget = {};
       for (const r of rules) {
         const target = ruleTarget(r);
+        if (!showRules && !expandedAttach.has(target)) continue;
         const base = target && objPos[target];
         if (!base) continue;
         const k = (perTarget[target] = (perTarget[target] || 0) + 1) - 1;
@@ -132,7 +170,8 @@ export default function Graph({ ontology, rules, mutate, notify, onOpenRules, on
       });
     }
     return list;
-  }, [ontology, rules, showTables, showActions, showRules, positions, selected, posOf, ruleTarget]);
+  }, [ontology, rules, showTables, showActions, showRules, expandedAttach,
+    toggleAttach, positions, selected, posOf, ruleTarget]);
 
   const edges = useMemo(() => {
     const list = [];
@@ -147,15 +186,17 @@ export default function Graph({ ontology, rules, mutate, notify, onOpenRules, on
         data: { kind: 'link', link: l },
       });
     }
-    if (showActions) for (const a of ontology.action_types) {
+    for (const a of ontology.action_types) {
+      if (!showActions && !expandedAttach.has(a.target_type)) continue;
       if (!ontology.object_types.some((o) => o.id === a.target_type)) continue;
       list.push({
         id: `e-act:${a.id}`, source: `obj:${a.target_type}`, target: `act:${a.id}`,
         sourceHandle: 'sr', className: 'attach-edge action', deletable: false, selectable: false,
       });
     }
-    if (showRules) for (const r of rules) {
+    for (const r of rules) {
       const target = ruleTarget(r);
+      if (!showRules && !expandedAttach.has(target)) continue;
       if (!target || !ontology.object_types.some((o) => o.id === target)) continue;
       list.push({
         id: `e-rule:${r.id}`, source: `rule:${r.id}`, target: `obj:${target}`,
@@ -181,7 +222,8 @@ export default function Graph({ ontology, rules, mutate, notify, onOpenRules, on
       }
     }
     return list;
-  }, [ontology, rules, showTables, showActions, showRules, selected, ruleTarget]);
+  }, [ontology, rules, showTables, showActions, showRules, expandedAttach,
+    selected, ruleTarget]);
 
   const onNodesChange = useCallback((changes) => {
     setPositions((prev) => {
@@ -245,10 +287,10 @@ export default function Graph({ ontology, rules, mutate, notify, onOpenRules, on
     <div>
       <div className="toolbar">
         <label className="check"><input type="checkbox" checked={showTables} onChange={(e) => setShowTables(e.target.checked)} /> 显示映射层（物理表 + join）</label>
-        <label className="check"><input type="checkbox" checked={showActions} onChange={(e) => setShowActions(e.target.checked)} /> 动作节点</label>
-        <label className="check"><input type="checkbox" checked={showRules} onChange={(e) => setShowRules(e.target.checked)} /> 规则节点</label>
+        <label className="check"><input type="checkbox" checked={showActions} onChange={(e) => setShowActions(e.target.checked)} /> 展开全部动作节点</label>
+        <label className="check"><input type="checkbox" checked={showRules} onChange={(e) => setShowRules(e.target.checked)} /> 展开全部规则节点</label>
         <button className="btn primary" onClick={() => setNewObjectOpen(true)}>＋ 新增对象类型</button>
-        <span className="hint">拖拽节点排版；从节点右侧端口拖到另一节点新建链接；双击空白处新增对象；点节点/连线在右侧编辑。所有编辑进草稿，发布后用户面生效。</span>
+        <span className="hint">默认只显示对象与链接，规则/动作折叠在对象节点的计数标记里，点标记展开。拖拽节点排版；从节点右侧端口拖到另一节点新建链接；双击空白处新增对象；点节点/连线在右侧编辑。所有编辑进草稿，发布后用户面生效。</span>
       </div>
       <div className="split graph-split">
         <div

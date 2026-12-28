@@ -71,6 +71,9 @@ class Store:
 
     def __init__(self, db_path=None):
         self._lock = threading.RLock()  # ThreadingHTTPServer 下保护全部读写
+        # 演示场景日期：种子数据的时间点（非实时），界面明示，免得看的人
+        # 拿今天的日期去对样例里的承诺交期/延期天数。
+        self.scenario_date = _load("seed.json").get("scenario_date")
         self.db = Database(db_path)
         self.db_path = self.db.path
         self.db_kind = self.db.kind

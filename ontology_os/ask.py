@@ -240,9 +240,11 @@ class AskEngine:
             if field:
                 return "sum", field
             return "count", None
-        if "最大" in q or "最高" in q or "最多" in q:
+        if any(w in q for w in ("最大", "最高", "最多", "最严重",
+                                "最长", "最久")):
             return ("max", field) if field else (None, None)
-        if "最小" in q or "最低" in q or "最少" in q:
+        if any(w in q for w in ("最小", "最低", "最少", "最轻",
+                                "最短")):
             return ("min", field) if field else (None, None)
         if any(w in q for w in ("多少", "几", "数量", "个数", "家", "票",
                                 "单", "统计", "分组")):
@@ -382,6 +384,13 @@ class AskEngine:
         if value is None:
             answer = (f"符合条件的{ot.get('display_name', type_id)}"
                       f"共 {len(matched_objs)} 条，{agg_label}无数据可算。")
+        elif kind in ("max", "min"):
+            # 「延期最严重的订单是哪张」要的是对象本身，不只是极值
+            top = [str(o.get(pk)) for o in matched_objs
+                   if o.get(agg_field) == value]
+            answer = (f"{ot.get('display_name', type_id)}{agg_label}"
+                      f"为 {_fmt(value)}，对应对象：{'、'.join(top)}"
+                      f"（命中 {len(matched_objs)} 条）。")
         else:
             answer = (f"{ot.get('display_name', type_id)}{agg_label}"
                       f"为 {_fmt(value)}"

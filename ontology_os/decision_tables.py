@@ -113,10 +113,13 @@ def table_projection_zh(table):
     lines = []
     for row in table.get("rows", []):
         expr = _row_expression(table, row)
-        projection = rules.chinese_projection({"expression": expr, "bindings": bindings})
         actions = "，".join(
             f"{col.get('label_zh', col['name'])}={value}"
             for col, value in zip(table.get("action_columns", []), row.get("actions", [])))
+        if expr == "1 == 1":  # 全空兜底行，别把内部恒真式露给人看
+            lines.append(f"{row.get('id')}：任意情况（无条件兜底），{actions}")
+            continue
+        projection = rules.chinese_projection({"expression": expr, "bindings": bindings})
         lines.append(f"{row.get('id')}：当 {projection} 时，{actions}")
     return lines
 
@@ -125,14 +128,17 @@ def evaluate_table(table, context):
     """输入决策表定义 + 上下文，输出命中行与结果。
 
     返回 {hit_policy, hit_rows: [行 id], results: [动作 dict],
-    projection_zh: [逐行中文投影]}。无命中时 hit_rows/results 为空，不抛异常；
+    hits: [{row_id, prose_zh, projection_zh, result, explanation_zh}],
+    explanation_zh: 中文命中解释, projection_zh: [逐行中文投影],
+    warnings}。无命中时 hit_rows/results/hits 为空，不抛异常；
     定义不合法或求值失败抛 DecisionTableError。
     """
     diag = validate_table(table)
     if not diag["ok"]:
         raise DecisionTableError("决策表定义不合法：" + "；".join(diag["errors"]))
-    hit_rows, results = [], []
-    for row in table["rows"]:
+    projections = table_projection_zh(table)
+    hit_rows, results, hits = [], [], []
+    for row, projection in zip(table["rows"], projections):
         expr = _row_expression(table, row)
         try:
             matched = bool(rules.evaluate(expr, context))
@@ -150,13 +156,31 @@ def evaluate_table(table, context):
             result[col["name"]] = value
         hit_rows.append(row["id"])
         results.append(result)
+        hits.append({
+            "row_id": row["id"],
+            "prose_zh": row.get("prose_zh", ""),
+            "projection_zh": projection,
+            "result": result,
+            "explanation_zh": "命中行 {}：{}".format(
+                row["id"], projection.split("：", 1)[-1]),
+        })
         if table.get("hit_policy", "first") == "first":
             break
+    if hits:
+        policy_zh = "首行命中即停" if table.get("hit_policy", "first") == "first" \
+            else "收集全部命中行"
+        explanation = (f"命中策略 {table.get('hit_policy', 'first')}"
+                       f"（{policy_zh}）："
+                       + "；".join(h["explanation_zh"] for h in hits))
+    else:
+        explanation = "无命中行：当前输入落在规则空洞里，没有任何一行条件成立"
     return {
         "hit_policy": table.get("hit_policy", "first"),
         "hit_rows": hit_rows,
         "results": results,
-        "projection_zh": table_projection_zh(table),
+        "hits": hits,
+        "explanation_zh": explanation,
+        "projection_zh": projections,
         "warnings": diag["warnings"],
     }
 

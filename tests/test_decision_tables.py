@@ -57,6 +57,24 @@ class DecisionTableTest(unittest.TestCase):
         self.assertIn("采购订单.延期天数 > 3", lines[0])
         self.assertIn("供应商.等级 = 'A'", lines[0])
 
+    def test_hits_carry_chinese_explanation(self):
+        out = evaluate_table(DEMO_TABLE, DEMO_CONTEXT)
+        self.assertEqual(len(out["hits"]), 1)
+        hit = out["hits"][0]
+        self.assertEqual(hit["row_id"], "r1")
+        self.assertEqual(hit["result"], {"action": "escalate"})
+        self.assertIn("命中行 r1", hit["explanation_zh"])
+        self.assertIn("采购订单.延期天数 > 3", hit["projection_zh"])
+        self.assertIn("first", out["explanation_zh"])
+
+    def test_no_hit_explanation_names_the_hole(self):
+        table = copy.deepcopy(DEMO_TABLE)
+        table["rows"] = table["rows"][:2]
+        ctx = {"order": {"delay_days": 1}, "supplier": {"tier": "B"}}
+        out = evaluate_table(table, ctx)
+        self.assertEqual(out["hits"], [])
+        self.assertIn("空洞", out["explanation_zh"])
+
     def test_invalid_table_raises(self):
         with self.assertRaises(DecisionTableError):
             evaluate_table({"hit_policy": "first"}, {})
