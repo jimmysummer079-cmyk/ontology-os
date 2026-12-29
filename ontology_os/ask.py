@@ -98,7 +98,14 @@ class AskEngine:
 
     # ------------------------------------------------------------ 解析
     def _match_type(self, q):
-        """最长同义词优先；「客户订单」不能被「订单」抢走。"""
+        """最长同义词优先；「客户订单」不能被「订单」抢走。
+
+        例外：「A级供应商延期最严重的订单」问的是订单，供应商等级只是
+        筛选条件，不能因为「供应商」比「订单」长就把类型抢走。
+        """
+        if re.search(r"[abc]\s*级供应商", q) and "订单" in q \
+                and "purchase_order" in self.types:
+            return "purchase_order", "订单"
         best = None
         for type_id, ot in self.types.items():
             names = [ot.get("display_name", "")] + TYPE_ALIASES.get(type_id, [])
@@ -140,8 +147,30 @@ class AskEngine:
         fields = self._fields_of(type_id)
         filters = []
 
+        # 否定延期：「没有延期/未延期」是 delay_days = 0，不能反着筛
+        no_delay = bool(re.search(r"(没有|未|不|无)延期", q))
+        if "delay_days" in fields and no_delay:
+            filters.append(("延期天数 = 0（未延期）",
+                            lambda o: (o.get("delay_days") or 0) == 0))
+        # 区间：「延期天数在3到7天之间」两端都含，不能只剩延期 > 0
+        range_m = None
+        if "delay_days" in fields:
+            range_m = re.search(
+                r"(?:延期(?:天数)?)?\s*(?:在)?\s*"
+                r"([0-9]+(?:\.[0-9]+)?|[一二两三四五六七八九十])\s*"
+                r"(?:到|至|-|~)\s*"
+                r"([0-9]+(?:\.[0-9]+)?|[一二两三四五六七八九十])\s*"
+                r"(?:天)?\s*之间", q)
+            if range_m:
+                lo, hi = _num(range_m.group(1)), _num(range_m.group(2))
+                if lo is not None and hi is not None:
+                    filters.append((
+                        f"延期天数在 {_fmt(lo)} 到 {_fmt(hi)} 之间",
+                        lambda o, lo=lo, hi=hi:
+                        lo <= (o.get("delay_days") or 0) <= hi))
         # 延期：delay_days > 0（「延期订单」）；带阈值走下面数值比较
-        if "delay_days" in fields and "延期" in q \
+        if "delay_days" in fields and "延期" in q and not no_delay \
+                and not range_m \
                 and not re.search(r"延期(天数)?\s*(超过|大于|>|至少|不少于)", q):
             filters.append(("延期天数 > 0",
                             lambda o: (o.get("delay_days") or 0) > 0))
@@ -188,19 +217,33 @@ class AskEngine:
                     filters.append((f"{label} = {_fmt(raw)}",
                                     lambda o, f=fid, v=raw: o.get(f) == v))
                 break
-        # 状态/枚举值中文叫法
+        # 状态/枚举值中文叫法；「未冻结」是否定，不能按「冻结」筛
         for word, fid, value in VALUE_ALIASES:
-            if fid in fields and word in q:
-                label = fields[fid].get("display_name", fid)
+            if fid not in fields or word not in q:
+                continue
+            label = fields[fid].get("display_name", fid)
+            if re.search(r"(未|没|不|非)" + re.escape(word), q):
+                filters.append((f"{label} ≠ {value}（未{word}）",
+                                lambda o, f=fid, v=value: o.get(f) != v))
+            else:
                 filters.append((f"{label} = {value}（{word}）",
                                 lambda o, f=fid, v=value: o.get(f) == v))
-        # 等级 A/B/C 级
-        if "tier" in fields:
-            m = re.search(r"([ABCabc])\s*级", q)
-            if m:
-                tier = m.group(1).upper()
-                filters.append((f"供应商等级 = {tier}",
-                                lambda o, v=tier: o.get("tier") == v))
+        # 等级 A/B/C 级：本类型有 tier 直接筛；采购订单经供应商关联筛，
+        # 不能把等级条件 silently 丢掉答成全部订单。
+        tier_m = re.search(r"([ABCabc])\s*级", q)
+        if tier_m and "tier" in fields:
+            tier = tier_m.group(1).upper()
+            filters.append((f"供应商等级 = {tier}",
+                            lambda o, v=tier: o.get("tier") == v))
+        elif tier_m and "supplier_code" in fields:
+            tier = tier_m.group(1).upper()
+            codes = {str(o.get("supplier_code"))
+                     for o in self.objects.get("supplier", [])
+                     if o.get("tier") == tier}
+            filters.append((
+                f"供应商等级 = {tier}（经供应商关联）",
+                lambda o, codes=codes:
+                str(o.get("supplier_code")) in codes))
         # 编码直查：问题里出现某对象主键/编码值（如 SUP-001、MAT-001）
         for fid in fields:
             if not (fid.endswith("_code") or fid == self.types[type_id]
@@ -225,14 +268,27 @@ class AskEngine:
         """返回 (kind, field_id)；kind: count/sum/avg/max/min/list。"""
         numeric = self._numeric_fields(type_id, objs)
         wants_list = any(w in q for w in ("哪些", "列出", "都有什么", "清单"))
+        # 「哪些库存低于安全库存，一共有多少」清单回答本身带条数，
+        # 不能被「多少」带偏成对某个字段求和。
         if wants_list and not any(w in q for w in
-                                  ("多少", "几", "总和", "合计", "平均")):
+                                  ("总和", "合计", "平均", "最大", "最小")):
             return "list", None
         field = self._match_field(q, type_id,
                                   exclude=(group_field,) if group_field
                                   else ())
         if field not in numeric:
+            # 「A级供应商延期最严重的订单」最长字段命中是供应商编码，
+            # 但聚合要的是数值字段（延期天数），在数值字段里再找一遍。
             field = None
+            fields = self._fields_of(type_id)
+            best_len = 0
+            for fid in numeric:
+                names = [fields[fid].get("display_name", "")] \
+                    + FIELD_ALIASES.get(fid, [])
+                for name in names:
+                    if name and name.lower() in q \
+                            and len(name) > best_len:
+                        field, best_len = fid, len(name)
         if any(w in q for w in ("平均", "均值")):
             return ("avg", field) if field else (None, None)
         if any(w in q for w in ("总和", "合计", "总共", "一共")):
@@ -275,7 +331,121 @@ class AskEngine:
         return str(value)
 
     # ------------------------------------------------------------ 回答
+    # 一句话多个问题时的意图词；双条件单意图（如「延期超过3天，
+    # 未冻结的订单有几单」）只有一个意图，不拆。
+    _INTENT_WORDS = ("多少", "几", "哪", "哪些", "平均", "总和", "合计",
+                     "最大", "最小", "最严重", "最久", "统计", "列出")
+    _UNSUPPORTED = ("或者", "还是", "占比", "比例", "同比", "环比",
+                    "为什么", "原因", "预测", "明天", "下周", "下个月")
+
     def ask(self, question):
+        """复合句入口：能拆成逐个可解析的问题就逐个答并合并；
+        拆不开或含不支持的问法就明说没听懂，绝不只答一半冒充全答。"""
+        q_raw = (question or "").strip()
+        q = q_raw.lower()
+        if not q:
+            return self._unknown(q_raw, "问题为空")
+        if any(w in q for w in self._UNSUPPORTED):
+            return self._unknown(
+                q_raw, "这类问法（选择/占比/原因/预测等）目前不支持，"
+                       "请拆成计数、求和、平均、最大/最小或清单逐个问")
+        # 单句里同时要两种聚合（「平均和最大延期天数」）且没有分句，
+        # 只答一种就是答非所问，明说拆开问。
+        agg_groups = [
+            any(w in q for w in ("平均", "均值")),
+            any(w in q for w in ("总和", "合计")),
+            any(w in q for w in ("最大", "最高", "最严重", "最久", "最长")),
+            any(w in q for w in ("最小", "最低", "最轻", "最短")),
+        ]
+        if sum(agg_groups) > 1 and not re.search(r"[，,；;]", q_raw) \
+                and not ("按" in q and "哪" in q):
+            return self._unknown(
+                q_raw, "一句话里同时问了两种算法，请拆开逐个问"
+                       "（如先问平均、再问最大）")
+        # 「采购订单和客户订单各有多少」：两类对象分别计数
+        each_m = re.search(r"(.+?)和(.+?)各有(多少|几)", q)
+        if each_m:
+            parts = []
+            for seg in (each_m.group(1), each_m.group(2)):
+                matched = self._match_type(seg)
+                if not matched:
+                    return self._unknown(
+                        q_raw, f"没认出「{seg}」是哪类对象，请拆开逐个问")
+                name = self.types[matched[0]].get(
+                    "display_name", matched[0])
+                parts.append(self._ask_single(f"{name}有多少"))
+            return self._combine(q_raw, parts)
+        clauses = [c.strip(" ？?。") for c in re.split(r"[，,；;]", q_raw)]
+        clauses = [c for c in clauses if c]
+        intent_clauses = [
+            c for c in clauses
+            if any(w in c.lower() for w in self._INTENT_WORDS)]
+        # 清单+计数、分组+最多哪家在单句里已能完整回答，不拆
+        single_ok = (
+            any(w in q for w in ("哪些", "列出", "清单"))
+            and not any(w in q for w in ("平均", "总和", "最大", "最小"))
+        ) or ("按" in q and ("统计" in q or "分组" in q)
+              and any(w in q for w in ("最多", "最高", "最少", "最低")))
+        if len(clauses) > 1 and len(intent_clauses) > 1 and not single_ok:
+            parts = []
+            for clause in clauses:
+                part = self._ask_single(clause)
+                if not part["understood"] and parts \
+                        and parts[-1]["understood"]:
+                    # 后半句省略对象/字段时继承前半句语境再试一次
+                    prev = parts[-1]["parsed"] or {}
+                    prev_name = prev.get("object_type_name", "")
+                    retry = f"{prev_name}{clause}"
+                    if prev.get("object_type") == "purchase_order" \
+                            and any(w in clause for w in
+                                    ("最严重", "最久", "最长")):
+                        retry = f"{prev_name}延期{clause}"
+                    part = self._ask_single(retry)
+                if not part["understood"]:
+                    return self._unknown(
+                        q_raw, f"一句话里有多个问题，其中「{clause}」"
+                               "没听懂，请拆开逐个问")
+                parts.append(part)
+            return self._combine(q_raw, parts)
+        return self._ask_single(question)
+
+    def _combine(self, question, parts):
+        """合并多个子问题的回答：答案逐条列，口径与出处合并保留。"""
+        answers = []
+        for part in parts:
+            text = part["answer"].rstrip("。")
+            answers.append(text)
+        source_ids = []
+        for part in parts:
+            for sid in (part.get("provenance") or {}).get("source_ids", []):
+                if sid not in source_ids:
+                    source_ids.append(sid)
+        return {
+            "understood": True,
+            "question": question,
+            "answer": "；".join(answers) + "。",
+            "value": None,
+            "rows": [],
+            "parts": parts,
+            "parsed": {"compound": True,
+                       "parts": [p["parsed"] for p in parts]},
+            "provenance": {
+                "caliber": "；".join(
+                    (p.get("provenance") or {}).get("caliber", "")
+                    for p in parts),
+                "scanned": sum(
+                    (p.get("provenance") or {}).get("scanned", 0)
+                    for p in parts),
+                "matched": sum(
+                    (p.get("provenance") or {}).get("matched", 0)
+                    for p in parts),
+                "source_ids": source_ids,
+                "definition": "已发布本体定义",
+            },
+            "examples": EXAMPLES,
+        }
+
+    def _ask_single(self, question):
         q_raw = (question or "").strip()
         q = q_raw.lower()
         if not q:
@@ -297,6 +467,14 @@ class AskEngine:
         group_field = self._parse_group(q, type_id)
         kind, agg_field = self._parse_aggregation(q, type_id, objs,
                                                   group_field)
+        # 「按供应商统计延期数量，最多的是哪家」：分组计数后报最高组，
+        # 不能被「最多」带偏成对订购数量求最大值。
+        group_top = None
+        if group_field and "哪" in q:
+            if any(w in q for w in ("最多", "最高")):
+                group_top, kind, agg_field = "max", "count", None
+            elif any(w in q for w in ("最少", "最低")):
+                group_top, kind, agg_field = "min", "count", None
         if kind is None:
             return self._unknown(
                 q_raw, f"认出了「{ot.get('display_name', type_id)}」，"
@@ -366,6 +544,15 @@ class AskEngine:
                       f"{agg_label}：" + "；".join(
                           f"{r['group']} {_fmt(r['value'])}" for r in rows)
                       + "。")
+            if group_top and rows:
+                best = (max if group_top == "max" else min)(
+                    r["value"] for r in rows)
+                picks = [r for r in rows if r["value"] == best]
+                word = "最多" if group_top == "max" else "最少"
+                names = "、".join(r["group"] for r in picks)
+                tie = "，并列" if len(picks) > 1 else ""
+                answer += (f"其中{word}的是 {names}"
+                           f"（{_fmt(best)}{tie}）。")
             return {"understood": True, "question": q_raw, "answer": answer,
                     "value": None, "rows": rows, "parsed": parsed,
                     "provenance": provenance, "examples": EXAMPLES}

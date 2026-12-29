@@ -10,6 +10,9 @@ DB 路径优先级：--db > 环境变量 ONTOLOGY_OS_DB > ./data/ontology.db
   --definition '{"id":"delayed_po","object_type":"purchase_order",\
 "filter":{"all":[{"property":"delay_days","op":"gt","value":0}]}}'
 加 --save 保存定义复用；--id 求值已保存对象集（见 docs/object-sets.md）。
+
+SDK 生成：python3 -m ontology_os generate-sdk [--db PATH] [--out DIR]
+按已发布本体定义生成 OpenAPI + Python 客户端（见 docs/sdk.md）。
 """
 
 import argparse
@@ -17,7 +20,7 @@ import json
 import os
 import sys
 
-from . import drafting
+from . import drafting, sdk_gen
 from .server import serve
 from .store import NotFoundError, Store, ValidationError
 
@@ -47,6 +50,12 @@ def main():
                        help="保存 --definition 给的定义后求值（默认只预览）")
     p_set.add_argument("--limit", type=int, default=None,
                        help="只返回前 N 条对象明细（count 仍是全量）")
+    p_sdk = sub.add_parser(
+        "generate-sdk", help="按已发布定义生成 OpenAPI + Python SDK")
+    p_sdk.add_argument("--db", default=None,
+                       help="SQLite 文件路径（默认同 serve；:memory: 为种子定义）")
+    p_sdk.add_argument("--out", default="sdk",
+                       help="生成物输出目录（默认 ./sdk）")
     args = parser.parse_args()
     if args.command == "serve":
         db_path = args.db or os.environ.get("ONTOLOGY_OS_DB") or DEFAULT_DB
@@ -55,6 +64,8 @@ def main():
         sys.exit(drafting.run_cli(args))
     elif args.command == "object-set":
         sys.exit(run_object_set(args))
+    elif args.command == "generate-sdk":
+        sys.exit(run_generate_sdk(args))
 
 
 def run_object_set(args):
@@ -86,6 +97,21 @@ def run_object_set(args):
         store.close()
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
+
+
+def run_generate_sdk(args):
+    """执行 generate-sdk：按已发布定义生成 SDK，输出摘要 JSON。"""
+    db_path = args.db or os.environ.get("ONTOLOGY_OS_DB") or DEFAULT_DB
+    store = Store(db_path)
+    try:
+        summary = sdk_gen.generate_sdk(
+            store.ontology, args.out,
+            published_version_id=store.published_version_id)
+    finally:
+        store.close()
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0
+
 
 
 if __name__ == "__main__":

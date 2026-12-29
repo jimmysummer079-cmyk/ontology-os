@@ -287,5 +287,41 @@ class TestSubmissionBypass(unittest.TestCase):
         self.assertLessEqual(len(result["objects"]), 100)
 
 
+class TestAuditDefinitionVersion(unittest.TestCase):
+    """网关内存审计与业务审计口径统一：definition_version。"""
+
+    def setUp(self):
+        self.store, self.gw = make_gateway()
+
+    def test_audit_entry_uses_definition_version(self):
+        self.gw.call("viewer-token", "query_objects",
+                     {"object_type": "purchase_order"})
+        entry = self.gw.audit[-1]
+        self.assertEqual(entry["definition_version"],
+                         self.store.published_version_id)
+        self.assertNotIn("published_version_id", entry)
+
+    def test_denied_audit_also_binds_definition_version(self):
+        with self.assertRaises(GatewayDenied):
+            self.gw.call(None, "query_objects",
+                         {"object_type": "purchase_order"})
+        entry = self.gw.audit[-1]
+        self.assertEqual(entry["outcome"], "denied")
+        self.assertEqual(entry["definition_version"],
+                         self.store.published_version_id)
+
+    def test_audit_binds_version_at_write_time(self):
+        self.gw.call("viewer-token", "query_objects",
+                     {"object_type": "purchase_order"})
+        first = self.gw.audit[-1]["definition_version"]
+        published = self.store.publish("审计版本绑定测试")
+        self.gw.call("viewer-token", "query_objects",
+                     {"object_type": "purchase_order"})
+        self.assertEqual(self.gw.audit[-1]["definition_version"],
+                         published["published_version_id"])
+        self.assertEqual(self.gw.audit[0]["definition_version"], first)
+        self.assertNotEqual(first, published["published_version_id"])
+
+
 if __name__ == "__main__":
     unittest.main()

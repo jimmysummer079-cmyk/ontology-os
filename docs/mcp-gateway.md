@@ -167,7 +167,7 @@ Agent 只见对象/链接/规则/动作不见裸表，工具在调用用户权�
 
 `seq, at, actor(用户), client(Agent), tool, object_type, target_id,
 params_digest(参数摘要/哈希，敏感值脱敏), outcome(ok/rejected/denied/error),
-rule_ref, proposal_id, published_version_id, latency_ms`
+rule_ref, proposal_id, definition_version, latency_ms`
 
 - `denied`（越权）与 `rejected`（规则拒绝）分开：前者是权限问题，后者是业务规则，
   验收与告警口径不同。

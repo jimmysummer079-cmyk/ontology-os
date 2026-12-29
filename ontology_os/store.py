@@ -430,24 +430,42 @@ class Store:
                 "请收窄过滤条件后分批处置")
         return evaluation, action
 
-    def preview_batch_action(self, set_id, action_id, params=None):
-        """批量处置预检（不改数据、不写审计）：逐目标真查动作的
-        submission_criteria 规则，报谁能处置、谁会被哪条规则拒绝。
-        累计上限/状态机等执行期守卫不在预检范围，执行时仍逐个真查，
-        结果以 apply 的逐条 outcome 为准。"""
+    def preview_batch_action(self, set_id, action_id, params=None,
+                             actor="demo-user"):
+        """批量处置预检（不改数据、不写审计）：逐目标按 apply_action
+        的同一条守卫链真查——参数校验、submission_criteria 规则、
+        累计上限、在副本上试算 edit_ops 后查状态机转换——报谁能
+        处置、谁会被哪道守卫拒绝及原因，口径与执行逐条 outcome
+        一致，不让用户执行了才知道。执行时仍逐个真查（数据可能
+        在预检后变化），结果以 apply 的逐条 outcome 为准。"""
         with self._lock:
             params = params or {}
             evaluation, action = self._batch_targets(set_id, action_id)
+            type_def = self.object_type(evaluation["object_type"])
             rows = []
             for target_id in evaluation["object_ids"]:
                 target = self.get_object(evaluation["object_type"], target_id)
                 row = {"target_id": target_id, "eligible": True,
                        "reason": "", "rule_id": None}
                 try:
+                    if type_def is not None and type_def.get("readonly"):
+                        raise ActionRejected(
+                            f"动作 {action_id} 的目标类型 "
+                            f"{evaluation['object_type']}"
+                            f"（{type_def.get('display_name', evaluation['object_type'])}）"
+                            "是只读对象，不能执行动作，拒绝。")
                     params_ctx = self._validate_params(action, params)
                     self._derive_params_ctx(action, target, params,
                                             params_ctx)
                     self._check_submission_criteria(action, target, params_ctx)
+                    self._check_cumulative_limit(
+                        action, target_id, target, params, params_ctx, actor)
+                    # edit_ops 只在副本上试算，状态机按试算后的状态查，
+                    # 与 apply_action 的 before/after 口径完全一致
+                    trial = copy.deepcopy(target)
+                    self._apply_edit_ops(action, trial, params_ctx)
+                    self._check_state_machine(
+                        type_def, evaluation["object_type"], target, trial)
                 except ActionRejected as exc:
                     row.update({"eligible": False, "reason": str(exc),
                                 "rule_id": exc.detail.get("rule_id")})
@@ -469,7 +487,8 @@ class Store:
         params 带 idempotency_key 时按目标派生子键，整批可安全重试。"""
         with self._lock:
             if dry_run:
-                return self.preview_batch_action(set_id, action_id, params)
+                return self.preview_batch_action(set_id, action_id, params,
+                                                 actor=actor)
             params = params or {}
             evaluation, _action = self._batch_targets(set_id, action_id)
             results = []
@@ -623,6 +642,9 @@ class Store:
                     (e for e in events
                      if e.get("shipment_no") == cargo["shipment_no"]),
                     key=lambda e: e.get("occurred_at") or "")
+                # 同一节点可有多条轨迹事件（如航行中多次 AIS 位置
+                # 报告）：按 occurred_at 排序后后写覆盖，取最新一条，
+                # 使当前节点地名与 cargo.current_location 同口径。
                 by_node = {e["event_type"]: e for e in timeline_events}
                 current_idx = self._CARGO_LIFECYCLE.index(
                     cargo["status"]) if cargo.get("status") in \

@@ -198,6 +198,63 @@ class TestBatchAction(unittest.TestCase):
             self.store.get_object("purchase_order", "PO-2026-001")
             ["expedite_count"], 0)
 
+    def test_preview_reports_state_machine_rejection(self):
+        # 批量升级：escalate_po 无 submission_criteria，冻结单只能靠
+        # 状态机拦——预检必须提前报出，不能执行了才知道（2 成功 1 拒绝）
+        audit_before = len(self.store.audit)
+        preview = self.store.preview_batch_action(
+            "delayed_po", "escalate_po")
+        rows = {r["target_id"]: r for r in preview["targets"]}
+        self.assertEqual(preview["eligible"], 2)
+        self.assertTrue(rows["PO-2026-001"]["eligible"])
+        self.assertTrue(rows["PO-2026-002"]["eligible"])
+        self.assertFalse(rows["PO-2026-003"]["eligible"])
+        self.assertIn("非法状态转换：frozen → escalated",
+                      rows["PO-2026-003"]["reason"])
+        # 预检不改数据、不写审计
+        self.assertEqual(len(self.store.audit), audit_before)
+        self.assertEqual(
+            self.store.get_object("purchase_order", "PO-2026-001")
+            ["status"], "open")
+        # 执行口径与预检一致：eligible 对应 applied，
+        # 被拒原因与预检 reason 逐字相同
+        result = self.store.apply_batch_action(
+            "delayed_po", "escalate_po", actor="tester")
+        self.assertEqual((result["applied"], result["rejected"]), (2, 1))
+        for outcome in result["results"]:
+            row = rows[outcome["target_id"]]
+            self.assertEqual(row["eligible"],
+                             outcome["outcome"] == "applied")
+            if not row["eligible"]:
+                self.assertEqual(row["reason"], outcome["message"])
+
+    def test_preview_reports_cumulative_limit_rejection(self):
+        # 累计上限同属执行守卫链：先改期 7 天落库，再预检 +1 天，
+        # 单次规则放行但累计 8 天超限，预检须提前报；带异于操作者
+        # 的审批人则预检放行，与执行口径一致
+        self.store.create_object_set({
+            "id": "one_po", "object_type": "purchase_order",
+            "kind": "static", "object_ids": ["PO-2026-001"]})
+        applied = self.store.apply_batch_action(
+            "one_po", "reschedule_po", {"new_date": "2026-12-28"},
+            actor="tester")
+        self.assertEqual(applied["applied"], 1)
+        preview = self.store.preview_batch_action(
+            "one_po", "reschedule_po", {"new_date": "2026-12-29"},
+            actor="tester")
+        self.assertEqual(preview["eligible"], 0)
+        self.assertIn("改期累计已达 8 天", preview["targets"][0]["reason"])
+        approved = self.store.preview_batch_action(
+            "one_po", "reschedule_po",
+            {"new_date": "2026-12-29", "approval_by": "manager"},
+            actor="tester")
+        self.assertEqual(approved["eligible"], 1)
+        self_approved = self.store.preview_batch_action(
+            "one_po", "reschedule_po",
+            {"new_date": "2026-12-29", "approval_by": "tester"},
+            actor="tester")
+        self.assertEqual(self_approved["eligible"], 0)
+
     def test_apply_partial_success_is_explicit(self):
         result = self.store.apply_batch_action(
             "delayed_po", "expedite_po", actor="tester")

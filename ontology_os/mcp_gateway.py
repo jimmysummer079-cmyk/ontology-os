@@ -104,7 +104,8 @@ class McpGateway:
             "outcome": outcome,  # ok / rejected / denied / error
             "rule_ref": rule_ref,
             "proposal_id": proposal_id,
-            "published_version_id": self.store.published_version_id,
+            # 与业务审计口径统一：definition_version 为写入时已发布定义版本
+            "definition_version": self.store.published_version_id,
             "message": message,
             # 读审计只记摘要（范围/行数），不记内容全文；denied 只记 digest 防刷
             "result_summary": result_summary,

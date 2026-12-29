@@ -1,7 +1,9 @@
 """样例④货在哪/箱单追踪种子版：查货、时间线、外部事件决策队列。"""
 
+import re
 import sys
 import unittest
+from datetime import date
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -33,6 +35,33 @@ class TestCargoTracking(unittest.TestCase):
         self.assertEqual(states["delivered"], "pending")
         self.assertEqual(entry["carrier"]["carrier_code"], "CAR-SEA")
         self.assertEqual(entry["destination"]["port_code"], "NLRTM")
+
+    def test_current_location_timeline_and_eta_consistent(self):
+        # 防地名漂移：逐件核查当前位置、时间线当前节点地名、ETA
+        # 三者口径自洽（Miller 复验曾发现 BL-2026-001 当前位置为
+        # 印度洋航段、时间线当前节点仍停在东海航段）。
+        scenario = date.fromisoformat(self.store.scenario_date)
+        self.assertEqual(len(self.result["shipments"]), 3)
+        for entry in self.result["shipments"]:
+            cargo = entry["cargo"]
+            with self.subTest(shipment_no=cargo["shipment_no"]):
+                current = [n for n in entry["timeline"]
+                           if n["state"] == "current"]
+                self.assertEqual(len(current), 1)
+                self.assertEqual(current[0]["node"], cargo["status"])
+                # current_location 可带「（AIS/GPS 模拟）」来源后缀，
+                # 去后缀后须与时间线当前节点（最新轨迹事件）地名一致
+                location = re.sub(r"（[^）]*）$", "",
+                                  cargo["current_location"])
+                self.assertEqual(current[0]["location"], location)
+                self.assertLessEqual(
+                    current[0]["occurred_at"][:10],
+                    self.store.scenario_date)
+                eta = date.fromisoformat(cargo["eta"])
+                planned = date.fromisoformat(cargo["planned_arrival"])
+                self.assertEqual(cargo["eta_delay_days"],
+                                 (eta - planned).days)
+                self.assertGreaterEqual(eta, scenario)
 
     def test_external_events_trigger_decision_queue(self):
         queue = {q["shipment_no"]: q

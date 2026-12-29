@@ -36,7 +36,7 @@ API 一览（前端与 tests 都走这组接口）：
   DELETE /api/object-sets/<id>        删除定义（不影响对象数据）
   POST /api/object-sets/<id>/evaluate {limit} 按当前数据求值
   POST /api/object-sets/<id>/batch-action {action_id, params, dry_run}
-                                      批量处置：dry_run 预检规则，执行逐条报结果
+                                      批量处置：dry_run 预检规则/状态机，执行逐条报结果
   GET  /api/audit                     审计日志
   GET  /api/audit.csv?action=&outcome= 审计导出 CSV（可按动作/结果筛选）
   POST /api/reset                     全重置（定义回 v1、数据回种子）

@@ -67,6 +67,68 @@ class AskTest(unittest.TestCase):
         self.assertEqual(r["value"], 9)
         self.assertIn("PO-2026-003", r["answer"])
 
+    def test_compound_two_conditions_single_intent(self):
+        # 双条件不能丢条件：等级经供应商关联、否定不能反着筛
+        self.assertEqual(self.store.ask(
+            "A级供应商延期超过3天的采购订单有几单？")["value"], 1)
+        self.assertEqual(self.store.ask(
+            "延期超过3天且未冻结的采购订单有几单？")["value"], 1)
+        self.assertEqual(self.store.ask(
+            "冻结且延期超过5天的采购订单有多少？")["value"], 1)
+        self.assertEqual(self.store.ask(
+            "海运中且ETA偏差超过3天的货物有几票？")["value"], 1)
+        r = self.store.ask("未冻结的采购订单里延期最久的是哪张？")
+        self.assertEqual(r["value"], 5)
+        self.assertIn("PO-2026-001", r["answer"])
+
+    def test_compound_negation_and_range(self):
+        self.assertEqual(self.store.ask(
+            "没有延期的采购订单有几单？")["value"], 1)
+        self.assertEqual(self.store.ask(
+            "延期天数在3到7天之间的采购订单有几单？")["value"], 1)
+
+    def test_compound_tier_modifier_asks_order(self):
+        r = self.store.ask("A级供应商延期最严重的订单是哪张？")
+        self.assertTrue(r["understood"])
+        self.assertEqual(r["parsed"]["object_type"], "purchase_order")
+        self.assertEqual(r["value"], 5)
+        self.assertIn("PO-2026-001", r["answer"])
+
+    def test_compound_two_questions_both_answered(self):
+        r = self.store.ask("延期采购订单有多少，最严重的是哪张？")
+        self.assertTrue(r["understood"])
+        self.assertIn("数量为 3", r["answer"])
+        self.assertIn("PO-2026-003", r["answer"])
+        self.assertEqual(len(r["parts"]), 2)
+        r = self.store.ask("采购订单一共有多少，平均延期天数是多少？")
+        self.assertIn("数量为 4", r["answer"])
+        self.assertIn("平均为 4", r["answer"])
+        r = self.store.ask("供应商有几家，采购订单有几单？")
+        self.assertIn("供应商数量为 3", r["answer"])
+        self.assertIn("采购订单数量为 4", r["answer"])
+        r = self.store.ask("采购订单和客户订单各有多少？")
+        self.assertIn("采购订单数量为 4", r["answer"])
+        self.assertIn("客户订单数量为 2", r["answer"])
+
+    def test_compound_list_with_count_and_group_top(self):
+        r = self.store.ask("哪些库存低于安全库存，一共有多少？")
+        self.assertTrue(r["understood"])
+        self.assertEqual(r["parsed"]["aggregation"], "list")
+        self.assertEqual(r["value"], 3)
+        r = self.store.ask("按供应商统计延期采购订单数量，最多的是哪家？")
+        self.assertTrue(r["understood"])
+        self.assertIn("并列", r["answer"])  # 三家各 1 单，不能只报一家
+
+    def test_compound_unparseable_refuses_honestly(self):
+        for q in ("延期订单占比是多少？", "为什么采购订单延期？",
+                  "平均和最大延期天数是多少？",
+                  "延期采购订单有多少，明天会下雨吗？"):
+            r = self.store.ask(q)
+            self.assertFalse(r["understood"], q)
+            self.assertIn("没听懂", r["answer"])
+            self.assertIsNone(r["value"])
+            self.assertTrue(r["examples"])
+
     def test_unknown_says_so_with_examples(self):
         r = self.store.ask("今天天气怎么样")
         self.assertFalse(r["understood"])

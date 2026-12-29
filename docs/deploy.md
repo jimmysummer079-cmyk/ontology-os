@@ -30,3 +30,12 @@ Render / Railway / Fly.io 等支持 Dockerfile 部署：连 GitHub 仓库、设�
 ## 方式三：Cloudflare Tunnel（自己电脑/内网机器出网）
 
 机器上跑服务后用 cloudflared 把本地端口映射到自有域名，无需公网 IP，HTTPS 由 Cloudflare 终结。适合演示，不适合长期生产（机器关机即下线）。
+
+## Windows EXE（内网验证）
+
+GitHub Actions `Build Windows EXE` 在 windows-latest 上用 PyInstaller 打单文件
+`ontology-os.exe`（含 static/sdk/docs），产物在 Actions 运行页的
+`ontology-os-windows-exe` artifact 下载。双击即启动 8765；
+内网部署先 `set ONTOLOGY_OS_TOKEN=长密码` 再启动，绑 0.0.0.0，
+访问 `http://<本机IP>:8765/?token=<令牌>`；不设令牌仅本机演示。
+数据库落在 EXE 同目录 `data/ontology.db`。

@@ -1,0 +1,1273 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Ontology OS API（supply-chain-demo）",
+    "version": "1",
+    "description": "按已发布本体定义生成：对象查询与动作调用。定义发布新版本后重跑 generate-sdk 跟上。"
+  },
+  "paths": {
+    "/api/objects": {
+      "get": {
+        "operationId": "listObjects",
+        "summary": "对象列表（q 任一字段模糊搜索）",
+        "parameters": [
+          {
+            "name": "type",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "purchase_order",
+                "supplier",
+                "material",
+                "inventory",
+                "receipt",
+                "customer_order",
+                "cargo_shipment",
+                "shipping_container",
+                "carrier",
+                "port",
+                "tracking_event",
+                "external_event",
+                "equipment",
+                "maintenance_work_order",
+                "spare_part",
+                "warehouse",
+                "transfer_order"
+              ]
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "对象列表",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "type": {
+                      "type": "string"
+                    },
+                    "q": {
+                      "type": "string",
+                      "nullable": true
+                    },
+                    "objects": {
+                      "type": "array",
+                      "items": {
+                        "oneOf": [
+                          {
+                            "$ref": "#/components/schemas/PurchaseOrder"
+                          },
+                          {
+                            "$ref": "#/components/schemas/Supplier"
+                          },
+                          {
+                            "$ref": "#/components/schemas/Material"
+                          },
+                          {
+                            "$ref": "#/components/schemas/Inventory"
+                          },
+                          {
+                            "$ref": "#/components/schemas/Receipt"
+                          },
+                          {
+                            "$ref": "#/components/schemas/CustomerOrder"
+                          },
+                          {
+                            "$ref": "#/components/schemas/CargoShipment"
+                          },
+                          {
+                            "$ref": "#/components/schemas/ShippingContainer"
+                          },
+                          {
+                            "$ref": "#/components/schemas/Carrier"
+                          },
+                          {
+                            "$ref": "#/components/schemas/Port"
+                          },
+                          {
+                            "$ref": "#/components/schemas/TrackingEvent"
+                          },
+                          {
+                            "$ref": "#/components/schemas/ExternalEvent"
+                          },
+                          {
+                            "$ref": "#/components/schemas/Equipment"
+                          },
+                          {
+                            "$ref": "#/components/schemas/MaintenanceWorkOrder"
+                          },
+                          {
+                            "$ref": "#/components/schemas/SparePart"
+                          },
+                          {
+                            "$ref": "#/components/schemas/Warehouse"
+                          },
+                          {
+                            "$ref": "#/components/schemas/TransferOrder"
+                          }
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "objects"
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "错误（error 字段说明原因）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  },
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/objects/{type}/{id}": {
+      "get": {
+        "operationId": "getObject",
+        "summary": "对象详情 + 关联对象（+ 派生属性）",
+        "parameters": [
+          {
+            "name": "type",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "purchase_order",
+                "supplier",
+                "material",
+                "inventory",
+                "receipt",
+                "customer_order",
+                "cargo_shipment",
+                "shipping_container",
+                "carrier",
+                "port",
+                "tracking_event",
+                "external_event",
+                "equipment",
+                "maintenance_work_order",
+                "spare_part",
+                "warehouse",
+                "transfer_order"
+              ]
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "对象详情",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "object_type": {
+                      "type": "string"
+                    },
+                    "object": {
+                      "oneOf": [
+                        {
+                          "$ref": "#/components/schemas/PurchaseOrder"
+                        },
+                        {
+                          "$ref": "#/components/schemas/Supplier"
+                        },
+                        {
+                          "$ref": "#/components/schemas/Material"
+                        },
+                        {
+                          "$ref": "#/components/schemas/Inventory"
+                        },
+                        {
+                          "$ref": "#/components/schemas/Receipt"
+                        },
+                        {
+                          "$ref": "#/components/schemas/CustomerOrder"
+                        },
+                        {
+                          "$ref": "#/components/schemas/CargoShipment"
+                        },
+                        {
+                          "$ref": "#/components/schemas/ShippingContainer"
+                        },
+                        {
+                          "$ref": "#/components/schemas/Carrier"
+                        },
+                        {
+                          "$ref": "#/components/schemas/Port"
+                        },
+                        {
+                          "$ref": "#/components/schemas/TrackingEvent"
+                        },
+                        {
+                          "$ref": "#/components/schemas/ExternalEvent"
+                        },
+                        {
+                          "$ref": "#/components/schemas/Equipment"
+                        },
+                        {
+                          "$ref": "#/components/schemas/MaintenanceWorkOrder"
+                        },
+                        {
+                          "$ref": "#/components/schemas/SparePart"
+                        },
+                        {
+                          "$ref": "#/components/schemas/Warehouse"
+                        },
+                        {
+                          "$ref": "#/components/schemas/TransferOrder"
+                        }
+                      ]
+                    },
+                    "linked": {
+                      "type": "object",
+                      "additionalProperties": true
+                    },
+                    "derived": {
+                      "type": "object",
+                      "additionalProperties": true
+                    }
+                  },
+                  "required": [
+                    "object_type",
+                    "object"
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "错误（error 字段说明原因）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  },
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/actions/{action_id}": {
+      "post": {
+        "operationId": "applyAction",
+        "summary": "执行动作（规则/状态机守卫，拒绝带原因并写审计）",
+        "parameters": [
+          {
+            "name": "action_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "expedite_po",
+                "reschedule_po",
+                "escalate_po",
+                "cargo_decision",
+                "assign_work_order",
+                "complete_work_order",
+                "execute_transfer",
+                "cancel_transfer"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ExpeditePoRequest"
+                  },
+                  {
+                    "$ref": "#/components/schemas/ReschedulePoRequest"
+                  },
+                  {
+                    "$ref": "#/components/schemas/EscalatePoRequest"
+                  },
+                  {
+                    "$ref": "#/components/schemas/CargoDecisionRequest"
+                  },
+                  {
+                    "$ref": "#/components/schemas/AssignWorkOrderRequest"
+                  },
+                  {
+                    "$ref": "#/components/schemas/CompleteWorkOrderRequest"
+                  },
+                  {
+                    "$ref": "#/components/schemas/ExecuteTransferRequest"
+                  },
+                  {
+                    "$ref": "#/components/schemas/CancelTransferRequest"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "动作结果（含更新后对象与审计）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "错误（error 字段说明原因）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  },
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "PurchaseOrder": {
+        "type": "object",
+        "title": "采购订单",
+        "properties": {
+          "po_no": {
+            "type": "string",
+            "title": "采购订单号"
+          },
+          "supplier_code": {
+            "type": "string",
+            "title": "供应商编码"
+          },
+          "material_code": {
+            "type": "string",
+            "title": "物料编码"
+          },
+          "qty": {
+            "type": "integer",
+            "title": "订购数量"
+          },
+          "promise_date": {
+            "type": "string",
+            "format": "date",
+            "title": "承诺交期"
+          },
+          "delay_days": {
+            "type": "integer",
+            "title": "延期天数"
+          },
+          "status": {
+            "type": "string",
+            "title": "状态",
+            "enum": [
+              "escalated",
+              "expediting",
+              "frozen",
+              "open",
+              "rescheduled"
+            ],
+            "description": "escalated=已升级；expediting=催交中；frozen=已冻结；open=待处理；rescheduled=已改期"
+          },
+          "expedite_count": {
+            "type": "integer",
+            "title": "催交次数"
+          },
+          "receiving_warehouse": {
+            "type": "string",
+            "title": "收货/主仓"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "po_no"
+        ]
+      },
+      "Supplier": {
+        "type": "object",
+        "title": "供应商",
+        "properties": {
+          "supplier_code": {
+            "type": "string",
+            "title": "供应商编码"
+          },
+          "name": {
+            "type": "string",
+            "title": "供应商名称"
+          },
+          "tier": {
+            "type": "string",
+            "title": "供应商等级",
+            "enum": [
+              "A",
+              "B",
+              "C"
+            ],
+            "description": "A=A 级（战略）；B=B 级（重要）；C=C 级（一般）"
+          },
+          "contact": {
+            "type": "string",
+            "title": "联系人"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "supplier_code"
+        ]
+      },
+      "Material": {
+        "type": "object",
+        "title": "物料",
+        "properties": {
+          "material_code": {
+            "type": "string",
+            "title": "物料编码"
+          },
+          "name": {
+            "type": "string",
+            "title": "物料名称"
+          },
+          "unit": {
+            "type": "string",
+            "title": "单位"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "material_code"
+        ]
+      },
+      "Inventory": {
+        "type": "object",
+        "title": "库存",
+        "properties": {
+          "inventory_id": {
+            "type": "string",
+            "title": "库存记录号"
+          },
+          "material_code": {
+            "type": "string",
+            "title": "物料编码"
+          },
+          "warehouse": {
+            "type": "string",
+            "title": "仓库"
+          },
+          "available_qty": {
+            "type": "integer",
+            "title": "可用库存"
+          },
+          "safety_stock": {
+            "type": "integer",
+            "title": "安全库存"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "inventory_id"
+        ]
+      },
+      "Receipt": {
+        "type": "object",
+        "title": "到货单",
+        "properties": {
+          "receipt_no": {
+            "type": "string",
+            "title": "到货单号"
+          },
+          "po_no": {
+            "type": "string",
+            "title": "采购订单号"
+          },
+          "received_qty": {
+            "type": "integer",
+            "title": "已到数量"
+          },
+          "received_date": {
+            "type": "string",
+            "format": "date",
+            "title": "到货日期"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "receipt_no"
+        ]
+      },
+      "CustomerOrder": {
+        "type": "object",
+        "title": "客户订单",
+        "properties": {
+          "so_no": {
+            "type": "string",
+            "title": "客户订单号"
+          },
+          "customer_name": {
+            "type": "string",
+            "title": "客户"
+          },
+          "material_code": {
+            "type": "string",
+            "title": "物料编码"
+          },
+          "due_date": {
+            "type": "string",
+            "format": "date",
+            "title": "客户交期"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "so_no"
+        ]
+      },
+      "CargoShipment": {
+        "type": "object",
+        "title": "货物/箱单",
+        "properties": {
+          "shipment_no": {
+            "type": "string",
+            "title": "箱单号"
+          },
+          "container_no": {
+            "type": "string",
+            "title": "集装箱号"
+          },
+          "carrier_code": {
+            "type": "string",
+            "title": "承运商编码"
+          },
+          "origin_port": {
+            "type": "string",
+            "title": "起运港"
+          },
+          "destination_port": {
+            "type": "string",
+            "title": "目的港"
+          },
+          "status": {
+            "type": "string",
+            "title": "状态",
+            "enum": [
+              "arrived_port",
+              "booked",
+              "customs",
+              "delivered",
+              "delivering",
+              "land_transit",
+              "loaded",
+              "on_vessel",
+              "picked_up",
+              "settled"
+            ],
+            "description": "arrived_port=已到港；booked=已订舱；customs=清关中；delivered=已签收；delivering=派送中；land_transit=陆运中；loaded=已装箱；on_vessel=海上航行；picked_up=已提货；settled=已结算"
+          },
+          "transport_mode": {
+            "type": "string",
+            "title": "运输方式",
+            "enum": [
+              "land",
+              "sea",
+              "warehouse"
+            ],
+            "description": "land=陆运；sea=海运；warehouse=在仓"
+          },
+          "current_location": {
+            "type": "string",
+            "title": "当前位置"
+          },
+          "eta": {
+            "type": "string",
+            "format": "date",
+            "title": "预计到达 ETA"
+          },
+          "planned_arrival": {
+            "type": "string",
+            "format": "date",
+            "title": "计划到达"
+          },
+          "required_date": {
+            "type": "string",
+            "format": "date",
+            "title": "客户需求日"
+          },
+          "eta_delay_days": {
+            "type": "integer",
+            "title": "ETA 偏差天数"
+          },
+          "decision_status": {
+            "type": "string",
+            "title": "决策状态",
+            "enum": [
+              "customer_notified",
+              "escalated",
+              "none",
+              "pending",
+              "rerouted"
+            ],
+            "description": "customer_notified=已通知客户；escalated=已升级异常；none=无需决策；pending=待决策；rerouted=已改路径"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "shipment_no"
+        ]
+      },
+      "ShippingContainer": {
+        "type": "object",
+        "title": "集装箱",
+        "properties": {
+          "container_no": {
+            "type": "string",
+            "title": "集装箱号"
+          },
+          "size": {
+            "type": "string",
+            "title": "箱型"
+          },
+          "status": {
+            "type": "string",
+            "title": "状态"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "container_no"
+        ]
+      },
+      "Carrier": {
+        "type": "object",
+        "title": "承运商",
+        "properties": {
+          "carrier_code": {
+            "type": "string",
+            "title": "承运商编码"
+          },
+          "name": {
+            "type": "string",
+            "title": "承运商名称"
+          },
+          "contact": {
+            "type": "string",
+            "title": "联系人"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "carrier_code"
+        ]
+      },
+      "Port": {
+        "type": "object",
+        "title": "港口/场站",
+        "properties": {
+          "port_code": {
+            "type": "string",
+            "title": "港口编码"
+          },
+          "name": {
+            "type": "string",
+            "title": "港口名称"
+          },
+          "city": {
+            "type": "string",
+            "title": "城市"
+          },
+          "congestion_level": {
+            "type": "string",
+            "title": "拥堵等级",
+            "enum": [
+              "high",
+              "low",
+              "medium"
+            ],
+            "description": "high=高；low=低；medium=中"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "port_code"
+        ]
+      },
+      "TrackingEvent": {
+        "type": "object",
+        "title": "轨迹事件",
+        "properties": {
+          "event_id": {
+            "type": "string",
+            "title": "事件编号"
+          },
+          "shipment_no": {
+            "type": "string",
+            "title": "箱单号"
+          },
+          "event_type": {
+            "type": "string",
+            "title": "节点"
+          },
+          "location": {
+            "type": "string",
+            "title": "地点"
+          },
+          "occurred_at": {
+            "type": "string",
+            "title": "实际时间"
+          },
+          "planned_at": {
+            "type": "string",
+            "title": "计划时间"
+          },
+          "source": {
+            "type": "string",
+            "title": "数据来源"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "event_id"
+        ]
+      },
+      "ExternalEvent": {
+        "type": "object",
+        "title": "外部事件",
+        "properties": {
+          "event_id": {
+            "type": "string",
+            "title": "事件编号"
+          },
+          "event_type": {
+            "type": "string",
+            "title": "事件类型",
+            "enum": [
+              "port_congestion",
+              "weather"
+            ],
+            "description": "port_congestion=港口拥堵；weather=天气"
+          },
+          "port_code": {
+            "type": "string",
+            "title": "影响港口"
+          },
+          "severity": {
+            "type": "string",
+            "title": "严重程度",
+            "enum": [
+              "high",
+              "low",
+              "medium"
+            ],
+            "description": "high=高；low=低；medium=中"
+          },
+          "description": {
+            "type": "string",
+            "title": "说明"
+          },
+          "delay_days": {
+            "type": "integer",
+            "title": "预计延误天数"
+          },
+          "active": {
+            "type": "boolean",
+            "title": "生效中"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "event_id"
+        ]
+      },
+      "Equipment": {
+        "type": "object",
+        "title": "设备",
+        "properties": {
+          "equipment_code": {
+            "type": "string",
+            "title": "设备编码"
+          },
+          "name": {
+            "type": "string",
+            "title": "设备名称"
+          },
+          "location": {
+            "type": "string",
+            "title": "位置/产线"
+          },
+          "status": {
+            "type": "string",
+            "title": "状态",
+            "enum": [
+              "fault",
+              "maintenance",
+              "running",
+              "stopped"
+            ],
+            "description": "fault=故障；maintenance=维修中；running=运行中；stopped=停机"
+          },
+          "criticality": {
+            "type": "string",
+            "title": "关键等级",
+            "enum": [
+              "A",
+              "B",
+              "C"
+            ],
+            "description": "A=A 级（关键）；B=B 级（重要）；C=C 级（一般）"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "equipment_code"
+        ]
+      },
+      "MaintenanceWorkOrder": {
+        "type": "object",
+        "title": "维修工单",
+        "properties": {
+          "work_order_no": {
+            "type": "string",
+            "title": "工单号"
+          },
+          "equipment_code": {
+            "type": "string",
+            "title": "设备编码"
+          },
+          "spare_part_code": {
+            "type": "string",
+            "title": "所需备件编码"
+          },
+          "fault_description": {
+            "type": "string",
+            "title": "故障描述"
+          },
+          "priority": {
+            "type": "string",
+            "title": "优先级",
+            "enum": [
+              "high",
+              "normal",
+              "urgent"
+            ],
+            "description": "high=高；normal=普通；urgent=紧急"
+          },
+          "status": {
+            "type": "string",
+            "title": "状态",
+            "enum": [
+              "assigned",
+              "cancelled",
+              "completed",
+              "in_progress",
+              "reported"
+            ],
+            "description": "assigned=已派工；cancelled=已取消；completed=已完工；in_progress=维修中；reported=已报修"
+          },
+          "assignee": {
+            "type": "string",
+            "title": "维修人"
+          },
+          "required_qty": {
+            "type": "integer",
+            "title": "所需备件数量"
+          },
+          "reported_at": {
+            "type": "string",
+            "title": "报修时间"
+          },
+          "due_date": {
+            "type": "string",
+            "format": "date",
+            "title": "要求完成日"
+          },
+          "completion_note": {
+            "type": "string",
+            "title": "完工说明"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "work_order_no"
+        ]
+      },
+      "SparePart": {
+        "type": "object",
+        "title": "备件",
+        "properties": {
+          "spare_part_code": {
+            "type": "string",
+            "title": "备件编码"
+          },
+          "name": {
+            "type": "string",
+            "title": "备件名称"
+          },
+          "available_qty": {
+            "type": "integer",
+            "title": "可用库存"
+          },
+          "safety_stock": {
+            "type": "integer",
+            "title": "安全库存"
+          },
+          "unit": {
+            "type": "string",
+            "title": "单位"
+          },
+          "warehouse": {
+            "type": "string",
+            "title": "仓库"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "spare_part_code"
+        ]
+      },
+      "Warehouse": {
+        "type": "object",
+        "title": "仓库",
+        "properties": {
+          "warehouse_code": {
+            "type": "string",
+            "title": "仓库编码"
+          },
+          "name": {
+            "type": "string",
+            "title": "仓库名称"
+          },
+          "city": {
+            "type": "string",
+            "title": "城市"
+          },
+          "status": {
+            "type": "string",
+            "title": "状态",
+            "enum": [
+              "active",
+              "disabled"
+            ],
+            "description": "active=启用；disabled=停用"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "warehouse_code"
+        ]
+      },
+      "TransferOrder": {
+        "type": "object",
+        "title": "调拨单",
+        "properties": {
+          "transfer_no": {
+            "type": "string",
+            "title": "调拨单号"
+          },
+          "material_code": {
+            "type": "string",
+            "title": "物料编码"
+          },
+          "from_warehouse": {
+            "type": "string",
+            "title": "调出仓"
+          },
+          "to_warehouse": {
+            "type": "string",
+            "title": "调入仓"
+          },
+          "qty": {
+            "type": "integer",
+            "title": "调拨数量"
+          },
+          "status": {
+            "type": "string",
+            "title": "状态",
+            "enum": [
+              "cancelled",
+              "completed",
+              "draft"
+            ],
+            "description": "cancelled=已取消；completed=已完成；draft=草稿"
+          },
+          "reason": {
+            "type": "string",
+            "title": "调拨原因"
+          },
+          "source_available": {
+            "type": "integer",
+            "title": "执行时调出仓可用（服务端现算快照）"
+          },
+          "dest_gap": {
+            "type": "integer",
+            "title": "执行时调入仓缺口（服务端现算快照）"
+          },
+          "idempotency_key": {
+            "type": "string",
+            "title": "幂等键（防重复提交）"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "transfer_no"
+        ]
+      },
+      "ExpeditePoRequest": {
+        "type": "object",
+        "title": "催交请求",
+        "properties": {
+          "target_id": {
+            "type": "string",
+            "title": "目标对象主键（purchase_order）"
+          },
+          "params": {
+            "type": "object",
+            "properties": {
+              "note": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "target_id"
+        ],
+        "additionalProperties": false
+      },
+      "ReschedulePoRequest": {
+        "type": "object",
+        "title": "改期请求",
+        "properties": {
+          "target_id": {
+            "type": "string",
+            "title": "目标对象主键（purchase_order）"
+          },
+          "params": {
+            "type": "object",
+            "properties": {
+              "new_date": {
+                "type": "string",
+                "format": "date"
+              },
+              "approval_by": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": true,
+            "required": [
+              "new_date"
+            ]
+          }
+        },
+        "required": [
+          "target_id"
+        ],
+        "additionalProperties": false
+      },
+      "EscalatePoRequest": {
+        "type": "object",
+        "title": "升级请求",
+        "properties": {
+          "target_id": {
+            "type": "string",
+            "title": "目标对象主键（purchase_order）"
+          },
+          "params": {
+            "type": "object",
+            "properties": {
+              "reason": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "target_id"
+        ],
+        "additionalProperties": false
+      },
+      "CargoDecisionRequest": {
+        "type": "object",
+        "title": "货物异常决策请求",
+        "properties": {
+          "target_id": {
+            "type": "string",
+            "title": "目标对象主键（cargo_shipment）"
+          },
+          "params": {
+            "type": "object",
+            "properties": {
+              "decision": {
+                "type": "string"
+              },
+              "note": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": true,
+            "required": [
+              "decision"
+            ]
+          }
+        },
+        "required": [
+          "target_id"
+        ],
+        "additionalProperties": false
+      },
+      "AssignWorkOrderRequest": {
+        "type": "object",
+        "title": "派工请求",
+        "properties": {
+          "target_id": {
+            "type": "string",
+            "title": "目标对象主键（maintenance_work_order）"
+          },
+          "params": {
+            "type": "object",
+            "properties": {
+              "assignee": {
+                "type": "string"
+              },
+              "note": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": true,
+            "required": [
+              "assignee"
+            ]
+          }
+        },
+        "required": [
+          "target_id"
+        ],
+        "additionalProperties": false
+      },
+      "CompleteWorkOrderRequest": {
+        "type": "object",
+        "title": "完工请求",
+        "properties": {
+          "target_id": {
+            "type": "string",
+            "title": "目标对象主键（maintenance_work_order）"
+          },
+          "params": {
+            "type": "object",
+            "properties": {
+              "completion_note": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "target_id"
+        ],
+        "additionalProperties": false
+      },
+      "ExecuteTransferRequest": {
+        "type": "object",
+        "title": "执行调拨请求",
+        "properties": {
+          "target_id": {
+            "type": "string",
+            "title": "目标对象主键（transfer_order）"
+          },
+          "params": {
+            "type": "object",
+            "properties": {
+              "note": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "target_id"
+        ],
+        "additionalProperties": false
+      },
+      "CancelTransferRequest": {
+        "type": "object",
+        "title": "取消调拨请求",
+        "properties": {
+          "target_id": {
+            "type": "string",
+            "title": "目标对象主键（transfer_order）"
+          },
+          "params": {
+            "type": "object",
+            "properties": {
+              "note": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "target_id"
+        ],
+        "additionalProperties": false
+      }
+    }
+  }
+}

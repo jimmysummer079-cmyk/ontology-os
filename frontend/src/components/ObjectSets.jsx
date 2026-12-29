@@ -4,7 +4,7 @@ import { Badge, Empty, ErrorBox, Field } from './common.jsx';
 
 // 对象集用户面（阶段 1）：列表/新建、预览命中、批量预检、批量执行。
 // 定义与求值语义见 docs/object-sets.md；批量处置走后端 batch-action，
-// 预检真查 submission_criteria，执行逐条报 applied/rejected，部分成功明示。
+// 预检按执行守卫链真查（规则/累计上限/状态机），执行逐条报 applied/rejected，部分成功明示。
 
 const OPS = [
   ['eq', '等于'], ['ne', '不等于'], ['gt', '大于'], ['gte', '大于等于'],
@@ -219,7 +219,7 @@ export default function ObjectSets({ ontology, refreshKey, notify, onOpenObject 
       <p className="hint">
         对象集按「类型 + 过滤条件」圈一组对象，保存后复用：
         dynamic 每次按当前数据持续命中，static 是固定主键名单。
-        选中对象集后可批量预检（真查规则）和批量执行，部分成功逐条明示。
+        选中对象集后可批量预检（真查规则与状态机）和批量执行，部分成功逐条明示。
       </p>
       <ErrorBox error={error} onRetry={() => load(selectedId)} />
       <div className="split rules-split">
@@ -318,7 +318,7 @@ export default function ObjectSets({ ontology, refreshKey, notify, onOpenObject 
                   </div>
                   <div className="btn-row">
                     <button className="btn" disabled={busy || !evaluation.count}
-                      onClick={runPrecheck}>批量预检（查规则）</button>
+                      onClick={runPrecheck}>批量预检（查规则+状态机）</button>
                     <button className="btn primary"
                       disabled={busy || !evaluation.count} onClick={runBatch}>
                       批量执行{batchAction.display_name}（{evaluation.count} 个）
