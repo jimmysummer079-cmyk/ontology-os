@@ -56,7 +56,13 @@ API 一览（前端与 tests 都走这组接口）：
   POST /api/draft/derived-properties  {derived_property} 新增派生属性声明
   PUT  /api/draft/derived-properties/<id> {derived_property} 改声明/参数
   DELETE /api/draft/derived-properties/<id> 删声明（发布后运行时不再求值）
-  POST /api/definitions/publish       {note} 校验草稿后发布（失败 422 带清单）
+  POST /api/draft/functions           {function} 新增沙箱函数声明
+  PUT  /api/draft/functions/<id>      {function} 改函数声明/源码
+  DELETE /api/draft/functions/<id>    删函数（发布后动作引用会校验拦截）
+  POST /api/draft/functions/try       {function,target_type,target_id,params} 试跑只回提议
+  POST /api/actions/<id>/propose      {target_id,params} 动作 dry-run 提议不落库
+  POST /api/definitions/publish       {note,acknowledge_breaking,function_diff_ack,function_confirm_by} 发布；
+                                      含破坏性变更须 acknowledge_breaking=true 显式确认（失败 422 带清单）
   POST /api/csv-import/preview        {object_type, csv_text, mapping} 映射预览+逐行校验
   POST /api/csv-import                {object_type, csv_text, mapping, mode} 导入有效行
   POST /api/definitions/rollback      {version_id} 指针切回历史版本
@@ -69,7 +75,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import decision_tables, rules as rule_engine, traversal
+from . import decision_tables, function_runtime, rules as rule_engine, traversal
 from .auth import (AuthDenied, demo_identity, is_loopback,
                    registry_from_env, resolve_startup_auth)
 from .store import ActionRejected, NotFoundError, Store, ValidationError
@@ -283,6 +289,7 @@ class Handler(BaseHTTPRequestHandler):
                     "published_version_id": STORE.published_version_id,
                     "scenario_date": STORE.scenario_date,
                     "db": STORE.db_kind, "db_kind": STORE.db_kind,
+                    "function_sandbox": function_runtime.sandbox_strength(),
                     "auth": "demo-loopback" if DEMO_MODE else "token"})
             if path == "/api/ontology":
                 return self._json(STORE.graph())
@@ -450,8 +457,13 @@ class Handler(BaseHTTPRequestHandler):
                     body.get("reason") or "", self.identity.subject,
                     idempotency_key=body.get("idempotency_key")))
             if path.startswith("/api/actions/"):
-                action_id = unquote(path.split("/")[3])
+                parts = path.split("/")
+                action_id = unquote(parts[3])
                 # actor 以身份为准，请求体自报 actor 一律忽略（防伪造）
+                if len(parts) == 5 and parts[4] == "propose":
+                    return self._json(STORE.propose_action(
+                        action_id, body.get("target_id", ""),
+                        body.get("params") or {}, self.identity.subject))
                 result = STORE.apply_action(action_id, body.get("target_id", ""),
                                             body.get("params") or {},
                                             self.identity.subject)
@@ -487,6 +499,14 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/draft/derived-properties":
                 return self._json(STORE.add_draft_derived_property(
                     _unwrap(body, "derived_property")))
+            if path == "/api/draft/functions/try":
+                return self._json(STORE.try_function(
+                    _unwrap(body, "function"),
+                    body.get("target_type", ""), body.get("target_id", ""),
+                    body.get("params") or {}, self.identity.subject))
+            if path == "/api/draft/functions":
+                return self._json(STORE.add_draft_function(
+                    _unwrap(body, "function")))
             if path == "/api/csv-import/preview":
                 return self._json(STORE.preview_csv_import(
                     body.get("object_type", ""), body.get("csv_text", ""),
@@ -497,7 +517,11 @@ class Handler(BaseHTTPRequestHandler):
                     body.get("mapping"), mode=body.get("mode") or "upsert",
                     actor=self.identity.subject))
             if path == "/api/definitions/publish":
-                return self._json(STORE.publish(body.get("note") or ""))
+                return self._json(STORE.publish(
+                    body.get("note") or "", actor=self.identity.subject,
+                    function_diff_ack=bool(body.get("function_diff_ack")),
+                    function_confirm_by=body.get("function_confirm_by"),
+                    acknowledge_breaking=body.get("acknowledge_breaking")))
             if path == "/api/definitions/rollback":
                 return self._json(STORE.rollback(body.get("version_id")))
             return self._json({"error": f"not found: {path}"}, 404)
@@ -527,6 +551,9 @@ class Handler(BaseHTTPRequestHandler):
                 if kind == "derived-properties":
                     return self._json(STORE.update_draft_derived_property(
                         item_id, _unwrap(body, "derived_property")))
+                if kind == "functions":
+                    return self._json(STORE.update_draft_function(
+                        item_id, _unwrap(body, "function")))
             return self._json({"error": f"not found: {path}"}, 404)
 
         return self._dispatch(route, "PUT")
@@ -549,6 +576,8 @@ class Handler(BaseHTTPRequestHandler):
                 if kind == "derived-properties":
                     return self._json(STORE.delete_draft_derived_property(
                         item_id))
+                if kind == "functions":
+                    return self._json(STORE.delete_draft_function(item_id))
             return self._json({"error": f"not found: {path}"}, 404)
 
         return self._dispatch(route, "DELETE")

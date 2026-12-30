@@ -10,13 +10,13 @@ Palantir 式**语义 + 动能**双半本体的可运行实现：对象/属性/�
 > 决策表最小版（试跑页）、样例④「货在哪」种子版、全局搜索、审计导出 CSV、
 > 发布前差异、智能问数最小版（规则解析、带口径与出处）、派生属性声明化
 > （定义声明、配置面可看可改）、样例②设备维护故障工单种子版、CSV 数据导入（配置面映射预览/逐行校验/只导有效行）、样例③库存调拨多仓平衡种子版（三仓库存缺口/富余、顺序分配建议、调拨草稿→规则门禁执行、同事务回写审计、幂等防双击）、内嵌 5 分钟走查引导（首次访问自动弹出，工作台处置→对象浏览器→货在哪→问数→审计五步，逐步切页签提示、可跳过可重开），
-> **289 个测试全过**（2026-12-29 实测）。项目名、协议为占位
+> **294 个测试全过**（2026-12-29 实测）。项目名、协议为占位
 > 默认（ontology-os / Apache-2.0），待项目所有者拍板。样例数据全部虚构。
 > 未含：企业连接器。对象集见 `docs/object-sets.md`，决策表见
 > `docs/decision-tables.md`，货在哪走查见 `docs/cargo-tracking-walkthrough.md`，
 > 派生属性见 `docs/derived-properties.md`，设备维护走查见
 > `docs/equipment-maintenance-walkthrough.md`，库存调拨走查见
-> `docs/inventory-transfer-walkthrough.md`，SDK 生成（`generate-sdk` 按已发布定义生成 OpenAPI + Python 客户端）见 `docs/sdk.md`，路线图见 `ROADMAP.md`。
+> `docs/inventory-transfer-walkthrough.md`，SDK 生成（`generate-sdk` 按已发布定义生成 OpenAPI + Python/TypeScript 客户端）见 `docs/sdk.md`，路线图见 `ROADMAP.md`。
 
 ## 一条命令启动
 
@@ -50,7 +50,7 @@ python3 -m ontology_os serve
 
 没装则用内置受限安全求值器（白名单 AST，绝不 `eval` 任意代码）。样例规则只用
 两引擎共同子集（基线版 27 个测试双引擎各跑一遍均全过，2026-12-26 实测；
-当前 289 个集成测试以内置求值器实测为准，zen 集成版待双引擎复测）。
+当前 294 个集成测试以内置求值器实测为准，zen 集成版待双引擎复测）。
 
 ## 鉴权（默认演示模式）
 
@@ -164,8 +164,8 @@ MCP 网关（只读工具 + 动作提议 + 审批，写不直改数据）见
 | `POST/PUT/DELETE /api/draft/rules[/<id>]` | 草稿规则增改删 |
 | `PUT /api/draft/action-types/<id>` | 草稿动作定义编辑 |
 | `GET /api/definitions/versions` | 版本列表 + 已发布指针 + 草稿脏标记 |
-| `GET /api/definitions/diff` | 草稿 vs 已发布差异（发布弹窗展示新增/删除/字段级变更） |
-| `POST /api/definitions/publish` `{note}` | 校验并发布草稿为新版本 |
+| `GET /api/definitions/diff` | 草稿 vs 已发布差异（发布弹窗展示新增/删除/字段级变更，`breaking_changes` 单列破坏性变更，无则空列表） |
+| `POST /api/definitions/publish` `{note, acknowledge_breaking}` | 校验并发布草稿为新版本；含破坏性变更（改主键/删属性等，见 diff 的 `breaking_changes`）须带 `acknowledge_breaking: true` 显式确认，否则 422 |
 | `POST /api/definitions/rollback` `{version_id}` | 版本指针切回历史版本 |
 | `POST /api/reset` | 全重置回种子（定义 v1 + 清审计） |
 
@@ -201,7 +201,7 @@ ontology-os/
     rules.json      # 规则三联体（语文原文+表达式+字段绑定+自带真/假样例）
     seed.json       # 种子数据（虚构，含延期/冻结/未延期与货物实例）
     walkthrough.md  # 逐步走查与预期结果
-  tests/            # unittest 289 个用例（零依赖）
+  tests/            # unittest 294 个用例（零依赖）
 ```
 
 定义文件用 JSON 而非 YAML：Python 标准库可直接解析、零依赖启动；字段命名与架构
@@ -218,7 +218,7 @@ make test        # 或 python3 -m unittest discover -s tests -v
 内存与库不分叉）、通用链接遍历、AI 起草、物化规划器、规则样例同步、
 链接连接键、改期防绕过/状态机/幂等、对象集与界面、决策表、货在哪、
 全局搜索/审计导出/发布差异、智能问数、派生属性声明化、设备维护样例。
-2026-12-29 实测：**289 tests OK**；服务冒烟（首页/health demo-loopback）通过。
+2026-12-29 实测：**294 tests OK**；服务冒烟（首页/health demo-loopback）通过。
 
 ## 与完整愿景的差距（诚实标注）
 
@@ -233,7 +233,7 @@ make test        # 或 python3 -m unittest discover -s tests -v
 | 物化规划器 | 最小版（对象粒度推荐、扇出规避、不可再聚合标记，见 docs/materialization-planner.md） | 增量水位刷新 + DuckDB/DWS 落地 |
 | 企业连接器 | **未做**（映射只声明、种子模拟；通知/webhook 只写审计） | 图库/DWS/ERP webhook 实测（第三阶段） |
 | 鉴权/MCP | REST token 鉴权（角色/权限分离、denied 审计）+ MCP 网关最小版（只读/提议/审批） | OIDC/SSO、行列级权限、标记 |
-| 治理/其他 | 单草稿+发布/回滚，无分支评审；决策表最小版（试跑页，未进草稿发布）；对象集后端+界面、智能问数最小版、派生属性声明化已落地 | 分支评审、决策表进草稿发布、TS SDK、多租户 |
+| 治理/其他 | 单草稿+发布/回滚，无分支评审；决策表最小版（试跑页，未进草稿发布）；对象集后端+界面、智能问数最小版、派生属性声明化已落地 | 分支评审、决策表进草稿发布、多租户 |
 
 MVP 证明的是闭环本身：**同一套定义**驱动配置面图谱/三联体与用户面工作台/动作/
 审计，配置改完发布即生效，规则真的约束动作，状态重启不丢。接真实数据走连接器

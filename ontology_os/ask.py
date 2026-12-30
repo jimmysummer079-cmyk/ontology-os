@@ -91,9 +91,12 @@ def _fmt(value):
 
 
 class AskEngine:
-    def __init__(self, ontology, objects):
+    def __init__(self, ontology, objects, allocations=None):
         self.ontology = ontology
         self.objects = objects
+        # 采购订单 -> 客户订单的分配关联（影响类问法靠它遍历，
+        # 条件先在采购订单上过滤，再沿关联答客户订单清单）
+        self.allocations = allocations or []
         self.types = {ot["id"]: ot for ot in ontology["object_types"]}
 
     # ------------------------------------------------------------ 解析
@@ -349,6 +352,11 @@ class AskEngine:
             return self._unknown(
                 q_raw, "这类问法（选择/占比/原因/预测等）目前不支持，"
                        "请拆成计数、求和、平均、最大/最小或清单逐个问")
+        # 「延期超过3天影响哪些客户订单」：条件在采购订单上，
+        # 答案在客户订单上，必须先过滤再沿 allocations 关联，
+        # 不能因为客户订单没有延期字段就把条件丢掉答全量清单。
+        if "客户订单" in q and "影响" in q and "延期" in q:
+            return self._ask_impact(q_raw, q)
         # 单句里同时要两种聚合（「平均和最大延期天数」）且没有分句，
         # 只答一种就是答非所问，明说拆开问。
         agg_groups = [
@@ -445,6 +453,83 @@ class AskEngine:
             "examples": EXAMPLES,
         }
 
+    def _ask_impact(self, q_raw, q):
+        """延期条件 -> 采购订单过滤 -> allocations 关联 -> 客户订单清单。"""
+        if not self.allocations:
+            return self._unknown(
+                q_raw, "没有采购订单与客户订单的关联数据，"
+                       "无法按延期条件算影响范围")
+        m = re.search(
+            r"延期(?:天数)?\s*(超过|大于|>|至少|不少于|不低于)\s*"
+            r"([0-9]+(?:\.[0-9]+)?|[一二两三四五六七八九十])", q)
+        if m:
+            threshold = _num(m.group(2))
+            if m.group(1) in ("至少", "不少于", "不低于"):
+                cond = lambda d: d >= threshold
+                cond_label = f"采购订单延期天数 ≥ {_fmt(threshold)}"
+            else:
+                cond = lambda d: d > threshold
+                cond_label = f"采购订单延期天数 > {_fmt(threshold)}"
+        elif re.search(r"(没有|未|不|无)延期", q):
+            return self._unknown(
+                q_raw, "「未延期影响哪些客户订单」口径不清，"
+                       "请换成延期阈值问法（如延期超过3天影响哪些客户订单）")
+        else:
+            cond = lambda d: d > 0
+            cond_label = "采购订单延期天数 > 0"
+        pos = {str(o.get("po_no")): o
+               for o in self.objects.get("purchase_order", [])}
+        sos = {str(o.get("so_no")): o
+               for o in self.objects.get("customer_order", [])}
+        hit, excluded = [], []
+        for alloc in self.allocations:
+            po = pos.get(str(alloc.get("po_no")))
+            so = sos.get(str(alloc.get("so_no")))
+            if po is None or so is None:
+                continue
+            delay = po.get("delay_days") or 0
+            entry = (str(alloc["so_no"]), str(alloc["po_no"]), delay)
+            (hit if cond(delay) else excluded).append(entry)
+        # 同一客户订单被多张采购订单影响时只列一次，出处保留全部
+        seen, rows = set(), []
+        for so_no, po_no, delay in hit:
+            if so_no in seen:
+                continue
+            seen.add(so_no)
+            rows.append({**sos[so_no], "via_po_no": po_no,
+                         "po_delay_days": delay})
+        names = "、".join(
+            f"{r['so_no']}（经 {r['via_po_no']}，延期 "
+            f"{_fmt(r['po_delay_days'])} 天）" for r in rows) or "无"
+        excluded_text = "、".join(
+            f"{so_no}（经 {po_no}，延期 {_fmt(delay)} 天，未达条件）"
+            for so_no, po_no, delay in excluded)
+        caliber = (
+            f"筛选：{cond_label}，先过滤采购订单再经 allocations "
+            f"关联客户订单；命中 {len(rows)} 条"
+            + (f"；筛掉：{excluded_text}" if excluded_text else ""))
+        answer = (f"受影响的客户订单共 {len(rows)} 条：{names}。")
+        return {
+            "understood": True, "question": q_raw, "answer": answer,
+            "value": len(rows), "rows": rows,
+            "parsed": {
+                "object_type": "customer_order",
+                "object_type_name": "客户订单",
+                "matched_word": "客户订单",
+                "filters": [cond_label + "（经 allocations 关联）"],
+                "aggregation": "list", "aggregation_field": None,
+                "group_by": None,
+            },
+            "provenance": {
+                "caliber": caliber,
+                "scanned": len(pos) + len(sos),
+                "matched": len(rows),
+                "source_ids": [r["so_no"] for r in rows],
+                "definition": "已发布本体定义",
+            },
+            "examples": EXAMPLES,
+        }
+
     def _ask_single(self, question):
         q_raw = (question or "").strip()
         q = q_raw.lower()
@@ -480,6 +565,20 @@ class AskEngine:
                 q_raw, f"认出了「{ot.get('display_name', type_id)}」，"
                        "但没认出要算什么（计数/求和/平均/列出）")
         filters = self._parse_filters(q, type_id, objs)
+        # 护栏：问题里带了条件词、但一个筛选都没解析出来时，
+        # 绝不把未过滤的清单/计数端出来，整句诚实拒答。
+        # （延期极值/平均的筛选在下面才移除，不受此护栏影响：
+        # 那些问法 filters 里本来就有延期条件。）
+        if kind in ("list", "count") and not filters:
+            cond_words = [w for w in ("延期", "冻结", "超过", "大于",
+                                      "至少", "低于安全库存", "海运中",
+                                      "清关", "拥堵")
+                          if w in q]
+            if cond_words:
+                return self._unknown(
+                    q_raw, f"条件「{'、'.join(cond_words)}」没能解析到"
+                           f"「{ot.get('display_name', type_id)}」的字段上，"
+                           "不拿未过滤的结果冒充")
         if agg_field == "delay_days" and kind in ("avg", "max", "min", "sum"):
             # 「平均延期天数」问的是全部订单的延期分布，不先筛掉未延期
             filters = [(d, fn) for d, fn in filters

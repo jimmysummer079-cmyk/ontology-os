@@ -19,7 +19,7 @@ from urllib.parse import quote
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from ontology_os.server import required_permission  # noqa: E402
-from ontology_os.store import ActionRejected, Store  # noqa: E402
+from ontology_os.store import ActionRejected, Store, ValidationError  # noqa: E402
 
 
 class TestGlobalSearch(unittest.TestCase):
@@ -136,6 +136,114 @@ class TestDraftDiff(unittest.TestCase):
         self.store.publish("加仓库")
         self.assertEqual(self.store.draft_diff()["summary"]["total"], 0)
 
+    def _draft_purchase_order(self):
+        return json.loads(json.dumps(
+            self.store._draft_ontology["object_types"][0]))
+
+    def test_breaking_changes_empty_without_changes(self):
+        # 无变更时稳定返回空列表，summary 形状不变
+        diff = self.store.draft_diff()
+        self.assertEqual(diff["breaking_changes"], [])
+        self.assertEqual(set(diff["summary"]),
+                         {"added", "removed", "changed", "total"})
+
+    def test_breaking_primary_key_change_flagged(self):
+        ot = self._draft_purchase_order()
+        ot["primary_key"] = "supplier_code"
+        self.store.update_draft_object_type(ot["id"], ot)
+        breaking = self.store.draft_diff()["breaking_changes"]
+        self.assertEqual(len(breaking), 1)
+        self.assertEqual(breaking[0]["kind"], "primary_key_changed")
+        self.assertEqual(breaking[0]["object_type"], "purchase_order")
+        self.assertEqual((breaking[0]["before"], breaking[0]["after"]),
+                         ("po_no", "supplier_code"))
+        self.assertIn("需专门评审", breaking[0]["reason"])
+
+    def test_breaking_display_name_change_not_flagged(self):
+        ot = self._draft_purchase_order()
+        ot["display_name"] = "采购单"
+        for prop in ot["properties"]:
+            if prop["id"] == "qty":
+                prop["display_name"] = "采购数量"
+        self.store.update_draft_object_type(ot["id"], ot)
+        diff = self.store.draft_diff()
+        self.assertEqual(diff["summary"]["total"], 1)
+        self.assertEqual(diff["breaking_changes"], [])
+
+    def test_breaking_property_removed_and_type_changed(self):
+        ot = self._draft_purchase_order()
+        ot["properties"] = [p for p in ot["properties"]
+                            if p["id"] != "receiving_warehouse"]
+        for prop in ot["properties"]:
+            if prop["id"] == "qty":
+                prop["type"] = "string"
+        self.store.update_draft_object_type(ot["id"], ot)
+        breaking = self.store.draft_diff()["breaking_changes"]
+        by_kind = {b["kind"]: b for b in breaking}
+        self.assertEqual(set(by_kind),
+                         {"property_removed", "property_type_changed"})
+        self.assertEqual(by_kind["property_removed"]["property"],
+                         "receiving_warehouse")
+        self.assertEqual(
+            (by_kind["property_type_changed"]["before"],
+             by_kind["property_type_changed"]["after"]),
+            ("integer", "string"))
+
+    def test_breaking_object_type_removed(self):
+        for link_id in ("po_supplier", "po_material", "po_receipts",
+                        "po_customer_order"):
+            self.store.delete_draft_link_type(link_id)
+        self.store.delete_draft_object_type("purchase_order")
+        breaking = self.store.draft_diff()["breaking_changes"]
+        self.assertEqual([b["kind"] for b in breaking],
+                         ["object_type_removed"])
+        self.assertEqual(breaking[0]["object_type"], "purchase_order")
+
+    def test_breaking_marker_in_frontend_source(self):
+        source = (Path(__file__).resolve().parent.parent
+                  / "frontend" / "src" / "App.jsx").read_text(
+                      encoding="utf-8")
+        self.assertIn("breaking_changes", source)
+        self.assertIn("破坏性变更，需专门评审", source)
+        self.assertIn("acknowledge_breaking", source)
+        self.assertIn("我已确认以上破坏性变更，并已走专门评审", source)
+
+    def _remove_receiving_warehouse(self):
+        ot = self._draft_purchase_order()
+        ot["properties"] = [p for p in ot["properties"]
+                            if p["id"] != "receiving_warehouse"]
+        self.store.update_draft_object_type(ot["id"], ot)
+
+    def test_publish_breaking_requires_explicit_ack(self):
+        self._remove_receiving_warehouse()
+        version_before = self.store.published_version_id
+        with self.assertRaises(ValidationError) as ctx:
+            self.store.publish("删收货仓属性")
+        self.assertIn("acknowledge_breaking=true",
+                      " ".join(ctx.exception.errors))
+        # 字符串 "true" 不算确认，只认布尔 true
+        with self.assertRaises(ValidationError):
+            self.store.publish("删收货仓属性",
+                               acknowledge_breaking="true")
+        self.assertEqual(self.store.published_version_id, version_before)
+        self.assertTrue(self.store.draft_dirty())
+        result = self.store.publish("删收货仓属性",
+                                     acknowledge_breaking=True)
+        self.assertEqual([b["kind"] for b in result["breaking_changes"]],
+                         ["property_removed"])
+        self.assertIn("已确认破坏性变更 1 条",
+                      result["version"]["note"])
+        self.assertIn("property_removed", result["version"]["note"])
+        self.assertFalse(self.store.draft_dirty())
+
+    def test_publish_non_breaking_needs_no_ack(self):
+        ot = self._draft_purchase_order()
+        ot["display_name"] = "采购单"
+        self.store.update_draft_object_type(ot["id"], ot)
+        result = self.store.publish("改显示名")
+        self.assertEqual(result["breaking_changes"], [])
+        self.assertEqual(result["version"]["note"], "改显示名")
+
 
 class TestHttpUserFacing(unittest.TestCase):
     @classmethod
@@ -184,6 +292,44 @@ class TestHttpUserFacing(unittest.TestCase):
         status, _, body = self.call("GET", "/api/definitions/diff")
         payload = json.loads(body.decode("utf-8"))
         self.assertEqual((status, payload["summary"]["total"]), (200, 0))
+        self.assertEqual(payload["breaking_changes"], [])
+
+    def test_publish_breaking_ack_http(self):
+        store = Store()
+        ot = json.loads(json.dumps(
+            store._draft_ontology["object_types"][0]))
+        ot["properties"] = [q for q in ot["properties"]
+                            if q["id"] != "receiving_warehouse"]
+        store.update_draft_object_type(ot["id"], ot)
+        old_store = self.server_module.STORE
+        self.server_module.STORE = store
+        try:
+            def post(body):
+                conn = http.client.HTTPConnection(
+                    "127.0.0.1", self.port, timeout=5)
+                conn.request("POST", "/api/definitions/publish",
+                             json.dumps(body),
+                             {"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                payload = json.loads(resp.read().decode("utf-8"))
+                conn.close()
+                return resp.status, payload
+            status, payload = post({"note": "删属性"})
+            self.assertEqual(status, 422)
+            self.assertIn("acknowledge_breaking=true",
+                          json.dumps(payload, ensure_ascii=False))
+            status, payload = post(
+                {"note": "删属性", "acknowledge_breaking": "true"})
+            self.assertEqual(status, 422)
+            status, payload = post(
+                {"note": "删属性", "acknowledge_breaking": True})
+            self.assertEqual(status, 200)
+            self.assertEqual(
+                [b["kind"] for b in payload["breaking_changes"]],
+                ["property_removed"])
+        finally:
+            self.server_module.STORE = old_store
+            store.close()
 
     def test_permissions(self):
         self.assertEqual(required_permission("GET", "/api/search"), "read")

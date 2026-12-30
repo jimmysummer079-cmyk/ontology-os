@@ -22,14 +22,16 @@
 import contextlib
 import copy
 import csv
+import difflib
 import hashlib
 import io
 import json
+import os
 import threading
 from datetime import date
 from pathlib import Path
 
-from . import ask as ask_engine, csv_import, derived as derived_props, object_sets, rules as rule_engine, traversal
+from . import ask as ask_engine, csv_import, derived as derived_props, function_runtime, object_sets, rules as rule_engine, traversal
 from .db import Database, now_iso
 from .validation import validate_definitions, validate_link_type
 
@@ -273,8 +275,9 @@ class Store:
     def ask(self, question):
         """智能问数（用户面）：规则解析自然语言 -> 对象查询 -> 带出处回答。"""
         with self._lock:
-            return ask_engine.AskEngine(self.ontology, self.objects).ask(
-                question)
+            return ask_engine.AskEngine(
+                self.ontology, self.objects,
+                allocations=self.allocations).ask(question)
 
     def global_search(self, q, limit=50):
         """全局搜索（用户面）：跨全部对象类型按任一标量字段模糊匹配。
@@ -463,9 +466,17 @@ class Store:
                     # edit_ops 只在副本上试算，状态机按试算后的状态查，
                     # 与 apply_action 的 before/after 口径完全一致
                     trial = copy.deepcopy(target)
-                    self._apply_edit_ops(action, trial, params_ctx)
-                    self._check_state_machine(
-                        type_def, evaluation["object_type"], target, trial)
+                    if action.get("function_ref"):
+                        definition = self._function_for_action(action)
+                        self._run_function_edits(
+                            definition, action,
+                            evaluation["object_type"], trial, params_ctx,
+                            actor)
+                    else:
+                        self._apply_edit_ops(action, trial, params_ctx)
+                        self._check_state_machine(
+                            type_def, evaluation["object_type"], target,
+                            trial)
                 except ActionRejected as exc:
                     row.update({"eligible": False, "reason": str(exc),
                                 "rule_id": exc.detail.get("rule_id")})
@@ -1136,9 +1147,93 @@ class Store:
                     "changes": changes})
         return {"added": added, "removed": removed, "changed": changed}
 
+    @classmethod
+    def _breaking_changes(cls, before_types, after_types):
+        """发布前破坏性变更标记（阶段 3 分支评审治理，只标记不拦截）。
+
+        只认会让既有数据/引用失效的四类：对象类型被删、已有类型
+        primary_key 变更、已有属性被删、已有属性 type 变更。新增
+        类型/属性、改 display_name 等普通变更不标记。无破坏性变更
+        时稳定返回空列表，方便前端与 SDK 消费。"""
+        before_by_id = {x["id"]: x for x in before_types or []
+                        if isinstance(x, dict) and x.get("id")}
+        after_by_id = {x["id"]: x for x in after_types or []
+                       if isinstance(x, dict) and x.get("id")}
+        out = []
+        for type_id in sorted(before_by_id):
+            before = before_by_id[type_id]
+            display_name = before.get("display_name") or type_id
+            after = after_by_id.get(type_id)
+            if after is None:
+                out.append({
+                    "kind": "object_type_removed",
+                    "object_type": type_id,
+                    "display_name": display_name,
+                    "property": None,
+                    "path": f"object_types[{type_id}]",
+                    "before": type_id,
+                    "after": None,
+                    "reason": f"对象类型 {display_name}（{type_id}）被删除，"
+                              "既有对象与引用将失效，需专门评审"})
+                continue
+            display_name = after.get("display_name") or display_name
+            if before.get("primary_key") != after.get("primary_key"):
+                out.append({
+                    "kind": "primary_key_changed",
+                    "object_type": type_id,
+                    "display_name": display_name,
+                    "property": after.get("primary_key"),
+                    "path": f"object_types[{type_id}].primary_key",
+                    "before": before.get("primary_key"),
+                    "after": after.get("primary_key"),
+                    "reason": f"对象类型 {display_name}（{type_id}）主键由 "
+                              f"{before.get('primary_key')} 改为 "
+                              f"{after.get('primary_key')}，属 breaking "
+                              "change，需专门评审"})
+            before_props = {p["id"]: p
+                            for p in before.get("properties") or []
+                            if isinstance(p, dict) and p.get("id")}
+            after_props = {p["id"]: p
+                           for p in after.get("properties") or []
+                           if isinstance(p, dict) and p.get("id")}
+            for prop_id in sorted(before_props):
+                before_prop = before_props[prop_id]
+                prop_name = before_prop.get("display_name") or prop_id
+                after_prop = after_props.get(prop_id)
+                if after_prop is None:
+                    out.append({
+                        "kind": "property_removed",
+                        "object_type": type_id,
+                        "display_name": display_name,
+                        "property": prop_id,
+                        "path": f"object_types[{type_id}]"
+                                f".properties[{prop_id}]",
+                        "before": before_prop.get("type"),
+                        "after": None,
+                        "reason": f"对象类型 {display_name}（{type_id}）属性 "
+                                  f"{prop_name}（{prop_id}）被删除，"
+                                  "既有数据与引用将失效，需专门评审"})
+                elif before_prop.get("type") != after_prop.get("type"):
+                    out.append({
+                        "kind": "property_type_changed",
+                        "object_type": type_id,
+                        "display_name": display_name,
+                        "property": prop_id,
+                        "path": f"object_types[{type_id}]"
+                                f".properties[{prop_id}].type",
+                        "before": before_prop.get("type"),
+                        "after": after_prop.get("type"),
+                        "reason": f"对象类型 {display_name}（{type_id}）属性 "
+                                  f"{prop_name}（{prop_id}）类型由 "
+                                  f"{before_prop.get('type')} 改为 "
+                                  f"{after_prop.get('type')}，既有数据可能"
+                                  "不兼容，需专门评审"})
+        return out
+
     def draft_diff(self):
         """草稿 vs 已发布差异（发布前展示）：对象/链接/动作/规则四类
-        的新增、删除与字段级变更，发布弹窗据此让配置者确认再发布。"""
+        的新增、删除与字段级变更，发布弹窗据此让配置者确认再发布。
+        breaking_changes 单列破坏性变更（无则空列表），只标记不拦截。"""
         with self._lock:
             sections = {
                 "object_types": self._section_diff(
@@ -1163,9 +1258,16 @@ class Store:
                 kind: sum(len(s[kind]) for s in sections.values())
                 for kind in ("added", "removed", "changed")}
             summary["total"] = sum(summary.values()) + (1 if meta else 0)
+            function_changes = self._function_changes()
+            if function_changes:
+                summary["function_changes"] = len(function_changes)
             return {"published_version_id": self.published_version_id,
                     "draft_dirty": self.draft_dirty(), "summary": summary,
-                    "sections": sections, "meta_changes": meta}
+                    "sections": sections, "meta_changes": meta,
+                    "function_changes": function_changes,
+                    "breaking_changes": self._breaking_changes(
+                        self.ontology.get("object_types"),
+                        self._draft_ontology.get("object_types"))}
 
     def _save_draft(self):
         self.db.save_draft(self._draft_ontology, self._draft_rules)
@@ -1431,6 +1533,101 @@ class Store:
             return {"ok": True, "deleted": item_id,
                     "draft_dirty": self.draft_dirty()}
 
+    # -------------------------------------------------- 沙箱函数草稿
+    @staticmethod
+    def _normalize_function(item):
+        if not isinstance(item, dict) or not item.get("id"):
+            raise ValidationError("function 必须包含 id")
+        if not item.get("source"):
+            raise ValidationError("function 必须包含 source")
+        item = copy.deepcopy(item)
+        item.setdefault("display_name", item["id"])
+        item.setdefault("runtime", "python-subprocess")
+        item.setdefault("entrypoint", "main")
+        item.setdefault("inputs", [])
+        item.setdefault("edit_targets", [])
+        item.setdefault("limits", {})
+        item["source_sha256"] = function_runtime.source_hash(item["source"])
+        return item
+
+    def _draft_functions(self):
+        if self._draft_ontology.get("functions") is None:
+            self._draft_ontology["functions"] = []
+        return self._draft_ontology["functions"]
+
+    def add_draft_function(self, item):
+        with self._lock, self._draft_guard():
+            item = self._normalize_function(item)
+            items = self._draft_functions()
+            if any(d["id"] == item["id"] for d in items):
+                raise ValidationError(f"函数 id 重复：{item['id']}")
+            items.append(item)
+            self._save_draft()
+            return {"ok": True, "function": copy.deepcopy(item),
+                    "draft_dirty": self.draft_dirty()}
+
+    def update_draft_function(self, item_id, item):
+        with self._lock, self._draft_guard():
+            items = self._draft_functions()
+            idx = next((i for i, d in enumerate(items)
+                        if d["id"] == item_id), None)
+            if idx is None:
+                raise NotFoundError(f"草稿中函数不存在：{item_id}")
+            merged = {**copy.deepcopy(items[idx]),
+                      **copy.deepcopy(item or {}), "id": item_id}
+            items[idx] = self._normalize_function(merged)
+            self._save_draft()
+            return {"ok": True, "function": copy.deepcopy(items[idx]),
+                    "draft_dirty": self.draft_dirty()}
+
+    def delete_draft_function(self, item_id):
+        with self._lock, self._draft_guard():
+            items = self._draft_functions()
+            if not any(d["id"] == item_id for d in items):
+                raise NotFoundError(f"草稿中函数不存在：{item_id}")
+            self._draft_ontology["functions"] = [
+                d for d in items if d["id"] != item_id]
+            self._save_draft()
+            return {"ok": True, "deleted": item_id,
+                    "draft_dirty": self.draft_dirty()}
+
+    def function_definition(self, function_id, ontology=None):
+        for item in (ontology or self.ontology).get("functions") or []:
+            if isinstance(item, dict) and item.get("id") == function_id:
+                return copy.deepcopy(item)
+        return None
+
+    def _function_changes(self):
+        """草稿 vs 已发布函数变更（含源码 diff 与 hash，发布强制展示）。"""
+        before = {f["id"]: f for f in self.ontology.get("functions") or []
+                  if isinstance(f, dict) and f.get("id")}
+        after = {f["id"]: f
+                 for f in self._draft_ontology.get("functions") or []
+                 if isinstance(f, dict) and f.get("id")}
+        changes = []
+        for function_id in sorted(set(before) | set(after)):
+            old, new = before.get(function_id), after.get(function_id)
+            old_source = (old or {}).get("source") or ""
+            new_source = (new or {}).get("source") or ""
+            if old is not None and new is not None \
+                    and _canonical(old) == _canonical(new):
+                continue
+            diff = list(difflib.unified_diff(
+                old_source.splitlines(), new_source.splitlines(),
+                fromfile=f"{function_id}（已发布）",
+                tofile=f"{function_id}（草稿）", lineterm=""))[:200]
+            changes.append({
+                "id": function_id,
+                "change": "added" if old is None else
+                          "removed" if new is None else "changed",
+                "source_sha256_before": function_runtime.source_hash(
+                    old_source) if old else None,
+                "source_sha256_after": function_runtime.source_hash(
+                    new_source) if new else None,
+                "source_diff": diff,
+            })
+        return changes
+
     # ---------------------------------------------------------- 发布/回滚
     def validate_draft(self):
         """发布前校验，返回错误清单（空 = 可发布）。草稿期允许暂时不一致，
@@ -1446,18 +1643,61 @@ class Store:
             errors.extend(self._edit_ops_errors(action, type_def))
         return errors
 
-    def publish(self, note=""):
+    def publish(self, note="", actor=None, function_diff_ack=False,
+                function_confirm_by=None, acknowledge_breaking=False):
+        """发布草稿为新版本。含破坏性变更时须显式确认
+        （acknowledge_breaking=True，只认布尔 true），未确认拒绝
+        发布（422）、版本不动、草稿保持 dirty；非破坏性发布
+        不受影响。确认清单随返回值给出，并记入版本 note 留痕。"""
         with self._lock:
             errors = self.validate_draft()
             if errors:
                 raise ValidationError("发布校验失败，未发布", errors)
+            breaking = self._breaking_changes(
+                self.ontology.get("object_types"),
+                self._draft_ontology.get("object_types"))
+            if breaking and acknowledge_breaking is not True:
+                raise ValidationError(
+                    "存在破坏性变更，需显式确认后发布，未发布",
+                    [b["reason"] for b in breaking] + [
+                        "确认已走专门评审后，发布请求带 "
+                        "acknowledge_breaking=true 重试"])
+            function_changes = self._function_changes()
+            if function_changes:
+                # 函数发布加严：必须先看过源码 diff+hash 并确认
+                # （GET /api/definitions/diff 的 function_changes）。
+                if not function_diff_ack:
+                    raise ValidationError(
+                        "本次发布含函数变更，须先查看源码 diff 与 hash "
+                        "并确认（function_diff_ack=true）",
+                        [f"函数 {c['id']} {c['change']} "
+                         f"sha256 {c['source_sha256_before']} -> "
+                         f"{c['source_sha256_after']}"
+                         for c in function_changes])
+                # 双人确认开关（默认关，企业部署打开）：确认人须不同于发布人
+                if os.environ.get(
+                        "ONTOLOGY_OS_FUNCTION_PUBLISH_CONFIRM") == "1":
+                    if not function_confirm_by or \
+                            function_confirm_by == actor:
+                        raise ValidationError(
+                            "函数发布双人确认已开启：须由发布人之外的人"
+                            "确认（function_confirm_by）")
+            stored_note = note or ""
+            if breaking:
+                ack = "；".join(f"{b['kind']}:{b['path']}"
+                                for b in breaking)
+                stored_note = (
+                    f"{stored_note}［已确认破坏性变更 {len(breaking)} 条："
+                    f"{ack}］" if stored_note else
+                    f"［已确认破坏性变更 {len(breaking)} 条：{ack}］")
             version_id = self.db.publish(self._draft_ontology, self._draft_rules,
-                                         note or "")
+                                         stored_note)
             self._reload()
             version = next(v for v in self.db.list_versions()
                            if v["id"] == version_id)
             return {"ok": True, "published_version_id": version_id,
                     "version": version, "draft_dirty": False,
+                    "breaking_changes": breaking,
                     "message": f"已发布定义 v{version_id}"
                                + (f"（{note}）" if note else "")}
 
@@ -1641,6 +1881,11 @@ class Store:
     def _edit_ops_errors(action, target_type_def):
         """edit_ops 结构校验，返回错误清单（发布校验与运行时共用）。"""
         ops = action.get("edit_ops")
+        if action.get("function_ref"):
+            if ops:
+                return [f"动作 {action.get('id')} function_ref 与 "
+                        "edit_ops 只能二选一（第一版不叠加）"]
+            return []  # 函数产 edit 集，运行时整批校验
         if ops is None:
             if action.get("id") in Store._LEGACY_EDIT_OPS:
                 return []  # 旧版本定义：运行时用兼容默认
@@ -1971,6 +2216,220 @@ class Store:
                 f"（{current} 只能转到 {transitions[current] or '无（终态）'}），"
                 "拒绝执行。")
 
+    # -------------------------------------------------- 沙箱函数执行
+    @staticmethod
+    def _validate_edit_value(prop_def, value, where):
+        prop_type = prop_def.get("type", "string")
+        if value is None:
+            return
+        if prop_type == "boolean" and not isinstance(value, bool):
+            raise ActionRejected(f"{where} 须为 boolean：{value!r}")
+        if prop_type == "integer" and (
+                isinstance(value, bool) or not isinstance(value, int)):
+            raise ActionRejected(f"{where} 须为 integer：{value!r}")
+        if prop_type == "number" and (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))):
+            raise ActionRejected(f"{where} 须为 number：{value!r}")
+        if prop_type in ("string", "date", "datetime", "enum") \
+                and not isinstance(value, str):
+            raise ActionRejected(f"{where} 须为 string：{value!r}")
+        if prop_type == "enum" and prop_def.get("enum_values") \
+                and value not in prop_def["enum_values"]:
+            raise ActionRejected(
+                f"{where} 不在枚举内：{value!r}"
+                f"（允许 {prop_def['enum_values']}）")
+        if prop_type == "date":
+            try:
+                date.fromisoformat(value)
+            except ValueError:
+                raise ActionRejected(
+                    f"{where} 须为 YYYY-MM-DD 日期：{value!r}") from None
+
+    def _run_function_edits(self, definition, action, target_type,
+                            target, params_ctx, actor):
+        """跑沙箱函数并整批校验 edit 集，返回 (target_changes,
+        extra_objects, meta, result)。任一 edit 不合法整批拒绝。"""
+        ctx = {
+            "target": copy.deepcopy(target),
+            "target_type": target_type,
+            "inputs": self._derived_inputs(definition, target),
+            "params": {k: v for k, v in params_ctx.items()
+                       if isinstance(v, (str, int, float, bool, type(None)))},
+            "as_of": self.scenario_date,
+            "definition_version": self.published_version_id,
+        }
+        try:
+            result, meta = function_runtime.run_function(
+                definition, ctx, actor=actor)
+        except function_runtime.FunctionError as exc:
+            raise ActionRejected(str(exc),
+                                 detail={"function_id": definition.get("id"),
+                                         "kind": exc.kind}) from exc
+        edits = result.get("edits")
+        if not isinstance(edits, list):
+            raise ActionRejected("函数必须返回 edits 数组",
+                                 detail={"function_id": definition.get("id")})
+        if len(edits) > function_runtime.MAX_EDITS:
+            raise ActionRejected(
+                f"函数 edit 集超过上限 {function_runtime.MAX_EDITS} 条"
+                f"（{len(edits)}），整批拒绝")
+        whitelist = {}
+        for spec in definition.get("edit_targets") or []:
+            if isinstance(spec, dict):
+                whitelist[spec.get("object_type")] = \
+                    set(spec.get("properties") or [])
+        grouped = {}
+        for i, edit in enumerate(edits):
+            where = f"函数 edit[{i}]"
+            if not isinstance(edit, dict):
+                raise ActionRejected(f"{where} 必须是对象")
+            edit_type = edit.get("object_type") or target_type
+            object_id = edit.get("object_id")
+            prop = edit.get("property")
+            if object_id is None or not prop or "value" not in edit:
+                raise ActionRejected(
+                    f"{where} 须含 object_id/property/value")
+            if edit_type != target_type and edit_type not in whitelist:
+                raise ActionRejected(
+                    f"{where} 类型 {edit_type} 不在目标/声明联动类型内，"
+                    "整批拒绝")
+            if edit_type not in whitelist:
+                raise ActionRejected(
+                    f"{where} 类型 {edit_type} 未在 edit_targets 声明，"
+                    "整批拒绝")
+            if prop not in whitelist[edit_type]:
+                raise ActionRejected(
+                    f"{where} 属性 {prop} 不在 {edit_type} 白名单内，"
+                    "整批拒绝")
+            type_def = self.object_type(edit_type)
+            if type_def is None or type_def.get("readonly"):
+                raise ActionRejected(
+                    f"{where} 类型 {edit_type} 不存在或只读，整批拒绝")
+            prop_def = next((p for p in type_def.get("properties") or []
+                             if p.get("id") == prop), None)
+            if prop_def is None:
+                raise ActionRejected(
+                    f"{where} 属性 {prop} 不属于 {edit_type}，整批拒绝")
+            self._validate_edit_value(prop_def, edit["value"],
+                                      f"{where} {edit_type}.{prop}")
+            grouped.setdefault((edit_type, str(object_id)), []).append(
+                (prop, edit["value"]))
+        target_changes = {}
+        extra_objects = []
+        target_pk = str(target.get(
+            (self.object_type(target_type) or {}).get("primary_key")))
+        for (edit_type, object_id), prop_edits in grouped.items():
+            type_def = self.object_type(edit_type)
+            found = self.get_object(edit_type, object_id)
+            if found is None:
+                raise ActionRejected(
+                    f"函数 edit 目标不存在：{edit_type}/{object_id}，"
+                    "整批拒绝")
+            after = copy.deepcopy(found)
+            changes = {}
+            for prop, value in prop_edits:
+                changes[prop] = {"from": copy.deepcopy(found.get(prop)),
+                                 "to": copy.deepcopy(value)}
+                after[prop] = copy.deepcopy(value)
+            self._check_state_machine(type_def, edit_type, found, after)
+            if edit_type == target_type and object_id == target_pk:
+                target.clear()
+                target.update(after)
+                target_changes = changes
+            else:
+                extra_objects.append((edit_type, after, {
+                    f"{edit_type}[{object_id}].{prop}": change
+                    for prop, change in changes.items()}))
+        meta = {**meta, "edit_count": len(edits)}
+        return target_changes, extra_objects, meta, result
+
+    def _function_for_action(self, action):
+        definition = self.function_definition(action.get("function_ref"))
+        if definition is None:
+            raise ActionRejected(
+                f"动作 {action['id']} 引用的函数未发布："
+                f"{action.get('function_ref')}，拒绝执行")
+        return definition
+
+    def try_function(self, definition, target_type, target_id,
+                     params=None, actor="demo-user"):
+        """试跑函数（草稿或已发布声明）：只回提议，不落库、不写审计。"""
+        with self._lock:
+            definition = self._normalize_function(definition)
+            type_def = self.object_type(target_type)
+            if type_def is None:
+                raise NotFoundError(f"对象类型不存在：{target_type}")
+            found = self.get_object(target_type, target_id)
+            if found is None:
+                raise NotFoundError(f"对象不存在：{target_type}/{target_id}")
+            target = copy.deepcopy(found)
+            action = {"id": f"try:{definition['id']}",
+                      "target_type": target_type, "parameters": []}
+            changes, extra, meta, result = self._run_function_edits(
+                definition, action, target_type, target, params or {},
+                actor)
+            edits = [{"object_type": target_type, "object_id": target_id,
+                      "property": prop, "from": c["from"], "to": c["to"]}
+                     for prop, c in changes.items()]
+            for edit_type, _after, extra_changes in extra:
+                for key, c in extra_changes.items():
+                    edits.append({"object_type": edit_type,
+                                  "property": key.rsplit(".", 1)[-1],
+                                  "from": c["from"], "to": c["to"]})
+            return {"ok": True, "dry_run": True, "edits": edits,
+                    "message": str(result.get("message") or "")[:500],
+                    "breakdown": result.get("breakdown"),
+                    "function": meta}
+
+    def propose_action(self, action_id, target_id, params=None,
+                       actor="demo-user"):
+        """动作提议（dry-run）：走完整守卫链但不落库、不写审计。"""
+        with self._lock:
+            action = self.action_type(action_id)
+            if action is None:
+                raise NotFoundError(f"动作不存在：{action_id}")
+            target_type = action.get("target_type")
+            type_def = self.object_type(target_type)
+            if type_def is None or type_def.get("readonly"):
+                raise ActionRejected(
+                    f"动作 {action_id} 目标类型不可写：{target_type}")
+            found = self.get_object(target_type, target_id)
+            if found is None:
+                raise NotFoundError(f"对象不存在：{target_type}/{target_id}")
+            target = copy.deepcopy(found)
+            params_ctx = self._validate_params(action, params or {})
+            self._derive_params_ctx(action, target, params or {}, params_ctx)
+            criteria = self._check_submission_criteria(
+                action, target, params_ctx)
+            self._check_cumulative_limit(action, target_id, target,
+                                         params or {}, params_ctx, actor)
+            function_meta = None
+            if action.get("function_ref"):
+                definition = self._function_for_action(action)
+                changes, extra, function_meta, result = \
+                    self._run_function_edits(
+                        definition, action, target_type, target,
+                        params_ctx, actor)
+                message = str(result.get("message") or "")[:500]
+            else:
+                changes = self._apply_edit_ops(action, target, params_ctx)
+                extra, message = [], ""
+                self._check_state_machine(type_def, target_type, found,
+                                          target)
+            edits = [{"object_type": target_type, "object_id": target_id,
+                      "property": prop, "from": c["from"], "to": c["to"]}
+                     for prop, c in changes.items()]
+            for edit_type, _after, extra_changes in extra:
+                for key, c in extra_changes.items():
+                    edits.append({"object_type": edit_type,
+                                  "property": key.rsplit(".", 1)[-1],
+                                  "from": c["from"], "to": c["to"]})
+            return {"ok": True, "dry_run": True, "action": action_id,
+                    "target_type": target_type, "edits": edits,
+                    "submission_criteria": criteria, "message": message,
+                    "function": function_meta}
+
     def apply_action(self, action_id, target_id, params=None, actor="demo-user"):
         """唯一写入口，按已发布动作定义执行：
         查定义 -> 按 target_type 找目标（只读拦截）-> 参数校验 ->
@@ -1982,6 +2441,8 @@ class Store:
             idem = None
             extra_objects = []
             transfer_summary = None
+            function_meta = None
+            function_message = ""
             try:
                 if idem_key is not None:
                     if not isinstance(idem_key, str) or not idem_key.strip():
@@ -2028,9 +2489,24 @@ class Store:
                     action, target, params_ctx)
                 approval_note = self._check_cumulative_limit(
                     action, target_id, target, params, params_ctx, actor)
-                changes = self._apply_edit_ops(action, target, params_ctx)
-                self._check_state_machine(type_def, target_type, found,
-                                          target)
+                if action.get("function_ref"):
+                    if action.get("edit_ops"):
+                        raise ActionRejected(
+                            f"动作 {action_id} function_ref 与 edit_ops "
+                            "只能二选一，拒绝执行")
+                    definition = self._function_for_action(action)
+                    changes, function_extra, function_meta, fn_result = \
+                        self._run_function_edits(
+                            definition, action, target_type, target,
+                            params_ctx, actor)
+                    extra_objects.extend(function_extra)
+                    function_message = str(
+                        fn_result.get("message") or "")[:500]
+                else:
+                    changes = self._apply_edit_ops(action, target,
+                                                   params_ctx)
+                    self._check_state_machine(type_def, target_type, found,
+                                              target)
                 if action_id == "execute_transfer":
                     # 落库前在同一把锁内按当前库存再校验一遍：
                     # 现算值与规则校验时不一致说明库存已变，拒绝重来
@@ -2109,8 +2585,19 @@ class Store:
                     rule_ref = rule["id"]
             if transfer_summary:
                 result["transfer"] = transfer_summary
+            if function_meta:
+                result["function"] = function_meta
             display = action.get("display_name", action_id)
             message = f"{target_id} 已执行{display}"
+            if function_meta:
+                message += (
+                    f"（函数 {function_meta['function_id']} "
+                    f"sha256:{function_meta['source_sha256'][:12]} "
+                    f"input:{function_meta['input_sha256'][:12]} "
+                    f"{function_meta['duration_ms']}ms "
+                    f"edits:{function_meta['edit_count']}）")
+                if function_message:
+                    message += f"：{function_message}"
             if transfer_summary:
                 message += (
                     f"：{transfer_summary['material_code']} "

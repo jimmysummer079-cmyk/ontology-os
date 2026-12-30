@@ -124,8 +124,9 @@ export default function App() {
     return true;
   }, [draftApiReady, loadAll, notify]);
 
-  const publish = async (note) => {
-    const res = await post('/api/definitions/publish', { note });
+  const publish = async (note, acknowledgeBreaking = false) => {
+    const res = await post('/api/definitions/publish',
+      { note, acknowledge_breaking: acknowledgeBreaking === true });
     if (ok(res)) {
       setPublishOpen(false);
       await loadAll();
@@ -301,10 +302,12 @@ function fmtDiffValue(v) {
 
 // 发布前差异：草稿 vs 已发布（GET /api/definitions/diff），
 // 新增/删除/字段级变更逐条列出，确认无误再发布。
+// breaking_changes（破坏性变更）单列红色标记，只标记不拦截发布。
 function DraftDiff({ diff, error }) {
   if (error) return <p className="msg err">差异加载失败：{error}</p>;
   if (!diff) return <p className="hint">正在计算草稿与已发布版的差异…</p>;
-  const { summary, sections, meta_changes: metaChanges } = diff;
+  const { summary, sections, meta_changes: metaChanges,
+    breaking_changes: breakingChanges = [] } = diff;
   if (!summary.total) {
     return <p className="msg ok">草稿与已发布版本 v{diff.published_version_id} 完全一致，没有待发布变更。</p>;
   }
@@ -316,6 +319,21 @@ function DraftDiff({ diff, error }) {
         <Badge tone="amber">变更 {summary.changed}</Badge>
         <Badge tone="red">删除 {summary.removed}</Badge>
       </p>
+      {breakingChanges.length > 0 && (
+        <div className="msg err">
+          <b>破坏性变更，需专门评审（{breakingChanges.length} 条）</b>
+          <ul className="diff-changes">
+            {breakingChanges.map((b, idx) => (
+              <li key={idx}>
+                <Badge tone="red">破坏性</Badge>{b.reason}
+                {' '}<code>{b.path}</code>：
+                <span className="diff-before">{fmtDiffValue(b.before)}</span>
+                {' → '}<span className="diff-after">{fmtDiffValue(b.after)}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       {DIFF_SECTIONS.map(([key, label]) => {
         const s = sections[key];
         if (!s || (!s.added.length && !s.removed.length && !s.changed.length)) return null;
@@ -369,6 +387,8 @@ function PublishModal({ draftDirty, draftApiReady, onClose, onPublish }) {
   const [busy, setBusy] = useState(false);
   const [diff, setDiff] = useState(null);
   const [diffError, setDiffError] = useState(null);
+  const [ackBreaking, setAckBreaking] = useState(false);
+  const breakingCount = diff?.breaking_changes?.length || 0;
   useEffect(() => {
     api('/api/definitions/diff').then((res) => {
       if (ok(res)) setDiff(res.data);
@@ -382,14 +402,25 @@ function PublishModal({ draftDirty, draftApiReady, onClose, onPublish }) {
           发布请求大概率会失败；等后端草稿接口上线后再发布。</p>
       )}
       <DraftDiff diff={diff} error={diffError} />
+      {breakingCount > 0 && (
+        <label className="msg err" style={{ display: 'block', cursor: 'pointer' }}>
+          <input type="checkbox" checked={ackBreaking}
+            onChange={(e) => setAckBreaking(e.target.checked)} />
+          {' '}我已确认以上破坏性变更，并已走专门评审
+        </label>
+      )}
       <p className="hint">发布后配置面草稿成为新的已发布版本，用户面（工作台 / 对象浏览器 / 审计）随即按新定义运行。</p>
       <Field label="发布说明 note">
         <input autoFocus value={note} placeholder="如：新增仓库对象，改期规则收紧到 5 天"
           onChange={(e) => setNote(e.target.value)} />
       </Field>
       <div className="btn-row">
-        <button className="btn primary" disabled={busy || (draftApiReady && !draftDirty)}
-          onClick={async () => { setBusy(true); await onPublish(note); setBusy(false); }}>
+        <button className="btn primary"
+          disabled={busy || (draftApiReady && !draftDirty)
+            || (breakingCount > 0 && !ackBreaking)}
+          onClick={async () => {
+            setBusy(true); await onPublish(note, ackBreaking); setBusy(false);
+          }}>
           确认发布
         </button>
         <button className="btn" onClick={onClose}>取消</button>

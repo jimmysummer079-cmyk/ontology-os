@@ -129,6 +129,39 @@ class AskTest(unittest.TestCase):
             self.assertIsNone(r["value"])
             self.assertTrue(r["examples"])
 
+    def test_delay_impact_on_customer_orders_filters_first(self):
+        # 条件在采购订单上、答案在客户订单上：先过滤再沿
+        # allocations 关联，SO-9002（经 PO-2026-002，延期 2 天）
+        # 不能误入「超过3天」的结果。
+        r = self.store.ask("延期超过3天影响哪些客户订单")
+        self.assertTrue(r["understood"])
+        self.assertEqual(r["value"], 1)
+        self.assertEqual(r["provenance"]["source_ids"], ["SO-9001"])
+        self.assertNotIn("SO-9002", r["answer"].split("：", 1)[1]
+                         .split("。")[0].replace("SO-9001", ""))
+        self.assertIn("筛掉：SO-9002", r["provenance"]["caliber"])
+        # 不同阈值
+        self.assertEqual(self.store.ask(
+            "延期超过5天影响哪些客户订单")["value"], 0)
+        self.assertEqual(self.store.ask(
+            "延期至少5天影响哪些客户订单")["value"], 1)
+        self.assertEqual(self.store.ask(
+            "延期影响哪些客户订单")["value"], 2)
+        self.assertEqual(self.store.ask(
+            "哪些客户订单受延期超过3天影响")["value"], 1)
+        # 相邻问法：影响哪些采购订单仍按延期条件过滤
+        r = self.store.ask("延期超过3天影响哪些采购订单")
+        self.assertEqual(r["value"], 2)
+        self.assertIn("PO-2026-001", r["answer"])
+        self.assertIn("PO-2026-003", r["answer"])
+
+    def test_unparsed_condition_refuses_instead_of_unfiltered_list(self):
+        # 条件解析不到目标类型字段上时整句拒答，不端未过滤清单
+        r = self.store.ask("哪些客户订单有延期风险")
+        self.assertFalse(r["understood"])
+        self.assertIn("没听懂", r["answer"])
+        self.assertIsNone(r["value"])
+
     def test_unknown_says_so_with_examples(self):
         r = self.store.ask("今天天气怎么样")
         self.assertFalse(r["understood"])

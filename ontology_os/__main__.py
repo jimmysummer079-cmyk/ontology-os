@@ -12,7 +12,7 @@ DB 路径优先级：--db > 环境变量 ONTOLOGY_OS_DB > ./data/ontology.db
 加 --save 保存定义复用；--id 求值已保存对象集（见 docs/object-sets.md）。
 
 SDK 生成：python3 -m ontology_os generate-sdk [--db PATH] [--out DIR]
-按已发布本体定义生成 OpenAPI + Python 客户端（见 docs/sdk.md）。
+按已发布本体定义生成 OpenAPI + Python/TypeScript 客户端（见 docs/sdk.md）。
 """
 
 import argparse
@@ -51,7 +51,7 @@ def main():
     p_set.add_argument("--limit", type=int, default=None,
                        help="只返回前 N 条对象明细（count 仍是全量）")
     p_sdk = sub.add_parser(
-        "generate-sdk", help="按已发布定义生成 OpenAPI + Python SDK")
+        "generate-sdk", help="按已发布定义生成 OpenAPI + Python/TypeScript SDK")
     p_sdk.add_argument("--db", default=None,
                        help="SQLite 文件路径（默认同 serve；:memory: 为种子定义）")
     p_sdk.add_argument("--out", default="sdk",

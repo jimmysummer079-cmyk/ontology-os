@@ -13,7 +13,7 @@
 
 import ast
 
-from . import derived as derived_props, rules as rule_engine
+from . import derived as derived_props, function_runtime, rules as rule_engine
 
 PROP_TYPES = {"string", "integer", "number", "boolean", "date",
               "datetime", "enum"}
@@ -247,7 +247,8 @@ def validate_link_type(link, object_types, existing_links=()):
             if link_id and (f"链接 {link_id}" in e or f"与 {link_id}）" in e)]
 
 
-def _validate_actions(ontology, by_id, rule_ids, errors):
+def _validate_actions(ontology, by_id, rule_ids, errors,
+                      function_ids=()):
     actions = ontology.get("action_types")
     if not isinstance(actions, list):
         errors.append("ontology.action_types 必须是数组")
@@ -279,6 +280,14 @@ def _validate_actions(ontology, by_id, rule_ids, errors):
             ref_id = ref[len("rule:"):] if ref.startswith("rule:") else ref
             if ref_id not in rule_ids:
                 errors.append(f"{label} 的提交条件引用了不存在的规则：{item}")
+        function_ref = action.get("function_ref")
+        if function_ref is not None:
+            if function_ref not in set(function_ids):
+                errors.append(f"{label} 的 function_ref 未声明："
+                              f"{function_ref}")
+            if action.get("edit_ops"):
+                errors.append(f"{label} function_ref 与 edit_ops "
+                              "只能二选一（第一版不叠加）")
         cumulative = action.get("cumulative_limit")
         if cumulative is not None:
             if not isinstance(cumulative, dict) or \
@@ -445,6 +454,112 @@ def _validate_derived_properties(ontology, by_id, errors):
             errors.append(f"{label} inputs alias 重复")
 
 
+def _validate_functions(ontology, by_id, errors):
+    """沙箱函数声明校验：源码扫描、inputs/edit_targets 引用、limits。
+
+    缺键 = 无沙箱函数（旧定义兼容）；显式空数组同义。返回函数 id 集。
+    """
+    declared = ontology.get("functions")
+    if declared is None:
+        return set()
+    if not isinstance(declared, list):
+        errors.append("ontology.functions 必须是数组")
+        return set()
+    _dup_ids(declared, "函数", errors)
+    function_ids = set()
+    for item in declared:
+        if not isinstance(item, dict) or not _is_str(item.get("id")):
+            continue
+        function_ids.add(item["id"])
+        label = f"函数 {item['id']}"
+        if not _is_str(item.get("display_name")):
+            errors.append(f"{label} 缺 display_name")
+        if item.get("runtime", "python-subprocess") != "python-subprocess":
+            errors.append(f"{label} runtime 只支持 python-subprocess："
+                          f"{item.get('runtime')}")
+        for err in function_runtime.validate_source(
+                item.get("source"), item.get("entrypoint") or "main"):
+            errors.append(f"{label} {err}")
+        try:
+            function_runtime.normalize_limits(item.get("limits"))
+        except function_runtime.FunctionError as exc:
+            errors.append(f"{label} {exc}")
+        target_type = item.get("target_type")
+        target_props = set()
+        if target_type is not None:
+            if target_type not in by_id:
+                errors.append(f"{label} 的 target_type 不存在：{target_type}")
+            else:
+                target_props = {q.get("id") for q in
+                                by_id[target_type].get("properties") or []
+                                if isinstance(q, dict)}
+        inputs = item.get("inputs") or []
+        if not isinstance(inputs, list):
+            errors.append(f"{label} inputs 必须是数组")
+            inputs = []
+        aliases = []
+        for spec in inputs:
+            if not isinstance(spec, dict) or not _is_str(spec.get("alias")):
+                errors.append(f"{label} inputs 每项须含 alias")
+                continue
+            aliases.append(spec["alias"])
+            ilabel = f"{label} 输入 {spec['alias']}"
+            if spec.get("cardinality", "many") not in ("one", "many"):
+                errors.append(f"{ilabel} cardinality 只能是 one/many")
+            input_type = spec.get("object_type")
+            if input_type not in by_id:
+                errors.append(f"{ilabel} 的 object_type 不存在：{input_type}")
+                continue
+            input_props = {q.get("id") for q in
+                           by_id[input_type].get("properties") or []
+                           if isinstance(q, dict)}
+            match = spec.get("match")
+            if not isinstance(match, dict) or not match:
+                errors.append(f"{ilabel} match 须为非空对象")
+                continue
+            for target_field, input_field in match.items():
+                if target_props and target_field not in target_props:
+                    errors.append(f"{ilabel} match 目标字段不是 "
+                                  f"{target_type} 的属性：{target_field}")
+                if input_field not in input_props:
+                    errors.append(f"{ilabel} match 关联字段不是 "
+                                  f"{input_type} 的属性：{input_field}")
+        if len(aliases) != len(set(aliases)):
+            errors.append(f"{label} inputs alias 重复")
+        edit_targets = item.get("edit_targets")
+        if not isinstance(edit_targets, list) or not edit_targets:
+            errors.append(f"{label} edit_targets 必须是非空数组"
+                          "（声明可改的对象类型与属性白名单）")
+            continue
+        for spec in edit_targets:
+            if not isinstance(spec, dict):
+                errors.append(f"{label} edit_targets 每项须为对象")
+                continue
+            edit_type = spec.get("object_type")
+            if edit_type not in by_id:
+                errors.append(f"{label} edit_targets 类型不存在：{edit_type}")
+                continue
+            if by_id[edit_type].get("readonly"):
+                errors.append(f"{label} edit_targets 指向只读类型 "
+                              f"{edit_type}，拒绝")
+            props = {q.get("id") for q in
+                     by_id[edit_type].get("properties") or []
+                     if isinstance(q, dict)}
+            declared_props = spec.get("properties")
+            if not isinstance(declared_props, list) or not declared_props:
+                errors.append(f"{label} edit_targets[{edit_type}] "
+                              "properties 必须是非空数组")
+                continue
+            for prop in declared_props:
+                if prop not in props:
+                    errors.append(f"{label} edit_targets[{edit_type}] "
+                                  f"属性不存在：{prop}")
+                if prop == by_id[edit_type].get("primary_key"):
+                    errors.append(f"{label} edit_targets[{edit_type}] "
+                                  "不能包含主键")
+    return function_ids
+
+
 def validate_definitions(ontology, rules):
     """发布前校验，返回错误清单（空 = 可发布）。"""
     errors = []
@@ -453,6 +568,8 @@ def validate_definitions(ontology, rules):
     by_id = _validate_object_types(ontology, errors)
     _validate_links(ontology, by_id, errors)
     _validate_derived_properties(ontology, by_id, errors)
+    function_ids = _validate_functions(ontology, by_id, errors)
     rule_ids = _validate_rules(rules, by_id, errors)
-    _validate_actions(ontology, by_id, rule_ids, errors)
+    _validate_actions(ontology, by_id, rule_ids, errors,
+                      function_ids=function_ids)
     return errors
