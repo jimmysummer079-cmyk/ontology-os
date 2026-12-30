@@ -76,7 +76,8 @@ class TestDerivedDeclarations(unittest.TestCase):
 
     def test_delete_declaration_removes_metric_after_publish(self):
         self.store.delete_draft_derived_property("kit_rate")
-        self.store.publish("下线齐套率")
+        # 删派生属性属破坏性变更，显式确认后发布
+        self.store.publish("下线齐套率", acknowledge_breaking=True)
         derived = self.store.object_detail(
             "purchase_order", "PO-2026-001")["derived"]
         self.assertNotIn("kit_rate", derived)

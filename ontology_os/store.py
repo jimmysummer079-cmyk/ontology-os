@@ -1148,86 +1148,391 @@ class Store:
         return {"added": added, "removed": removed, "changed": changed}
 
     @classmethod
-    def _breaking_changes(cls, before_types, after_types):
-        """发布前破坏性变更标记（阶段 3 分支评审治理，只标记不拦截）。
+    def _breaking_changes(cls, before_ontology, after_ontology,
+                          before_rules=(), after_rules=()):
+        """发布前破坏性变更标记（阶段 3 分支评审治理）。
 
-        只认会让既有数据/引用失效的四类：对象类型被删、已有类型
-        primary_key 变更、已有属性被删、已有属性 type 变更。新增
-        类型/属性、改 display_name 等普通变更不标记。无破坏性变更
-        时稳定返回空列表，方便前端与 SDK 消费。"""
-        before_by_id = {x["id"]: x for x in before_types or []
-                        if isinstance(x, dict) and x.get("id")}
-        after_by_id = {x["id"]: x for x in after_types or []
-                       if isinstance(x, dict) and x.get("id")}
+        口径：只认既有消费者/引用/数据语义被静默失效、或守卫被
+        拿掉的变更——对象/链接/动作/规则被删、端点与契约变更、
+        提交条件与累计上限守卫移除等。业务调参不认：规则
+        expression 收紧、动作 edit 公式调整、display 改名、新增
+        optional 参数/提交条件等照常发布，避免确认门成狼来了。
+        无破坏性变更时稳定返回空列表；条目按 section、id、kind、
+        path 确定排序，不做去重合并，评审人看全貌。"""
+        before_ontology = before_ontology or {}
+        after_ontology = after_ontology or {}
         out = []
-        for type_id in sorted(before_by_id):
-            before = before_by_id[type_id]
+
+        def by_id(items):
+            return {x["id"]: x for x in items or []
+                    if isinstance(x, dict) and x.get("id")}
+
+        def add(kind, section, item_id, display_name, path, before, after,
+                reason, object_type=None, prop=None):
+            out.append({
+                "kind": kind, "section": section, "id": item_id,
+                "object_type": object_type,
+                "display_name": display_name or item_id,
+                "property": prop, "path": path,
+                "before": copy.deepcopy(before),
+                "after": copy.deepcopy(after), "reason": reason})
+
+        # ---- 对象类型 ----
+        before_types = by_id(before_ontology.get("object_types"))
+        after_types = by_id(after_ontology.get("object_types"))
+        for type_id in sorted(before_types):
+            before = before_types[type_id]
             display_name = before.get("display_name") or type_id
-            after = after_by_id.get(type_id)
+            after = after_types.get(type_id)
             if after is None:
-                out.append({
-                    "kind": "object_type_removed",
-                    "object_type": type_id,
-                    "display_name": display_name,
-                    "property": None,
-                    "path": f"object_types[{type_id}]",
-                    "before": type_id,
-                    "after": None,
-                    "reason": f"对象类型 {display_name}（{type_id}）被删除，"
-                              "既有对象与引用将失效，需专门评审"})
+                add("object_type_removed", "object_types", type_id,
+                    display_name, f"object_types[{type_id}]", type_id, None,
+                    f"对象类型 {display_name}（{type_id}）被删除，"
+                    "既有对象与引用将失效，需专门评审",
+                    object_type=type_id)
                 continue
             display_name = after.get("display_name") or display_name
             if before.get("primary_key") != after.get("primary_key"):
-                out.append({
-                    "kind": "primary_key_changed",
-                    "object_type": type_id,
-                    "display_name": display_name,
-                    "property": after.get("primary_key"),
-                    "path": f"object_types[{type_id}].primary_key",
-                    "before": before.get("primary_key"),
-                    "after": after.get("primary_key"),
-                    "reason": f"对象类型 {display_name}（{type_id}）主键由 "
-                              f"{before.get('primary_key')} 改为 "
-                              f"{after.get('primary_key')}，属 breaking "
-                              "change，需专门评审"})
-            before_props = {p["id"]: p
-                            for p in before.get("properties") or []
-                            if isinstance(p, dict) and p.get("id")}
-            after_props = {p["id"]: p
-                           for p in after.get("properties") or []
-                           if isinstance(p, dict) and p.get("id")}
+                add("primary_key_changed", "object_types", type_id,
+                    display_name,
+                    f"object_types[{type_id}].primary_key",
+                    before.get("primary_key"), after.get("primary_key"),
+                    f"对象类型 {display_name}（{type_id}）主键由 "
+                    f"{before.get('primary_key')} 改为 "
+                    f"{after.get('primary_key')}，属 breaking "
+                    "change，需专门评审",
+                    object_type=type_id, prop=after.get("primary_key"))
+            before_props = by_id(before.get("properties"))
+            after_props = by_id(after.get("properties"))
             for prop_id in sorted(before_props):
                 before_prop = before_props[prop_id]
                 prop_name = before_prop.get("display_name") or prop_id
                 after_prop = after_props.get(prop_id)
                 if after_prop is None:
-                    out.append({
-                        "kind": "property_removed",
-                        "object_type": type_id,
-                        "display_name": display_name,
-                        "property": prop_id,
-                        "path": f"object_types[{type_id}]"
-                                f".properties[{prop_id}]",
-                        "before": before_prop.get("type"),
-                        "after": None,
-                        "reason": f"对象类型 {display_name}（{type_id}）属性 "
-                                  f"{prop_name}（{prop_id}）被删除，"
-                                  "既有数据与引用将失效，需专门评审"})
+                    add("property_removed", "object_types", type_id,
+                        display_name,
+                        f"object_types[{type_id}].properties[{prop_id}]",
+                        before_prop.get("type"), None,
+                        f"对象类型 {display_name}（{type_id}）属性 "
+                        f"{prop_name}（{prop_id}）被删除，"
+                        "既有数据与引用将失效，需专门评审",
+                        object_type=type_id, prop=prop_id)
                 elif before_prop.get("type") != after_prop.get("type"):
-                    out.append({
-                        "kind": "property_type_changed",
-                        "object_type": type_id,
-                        "display_name": display_name,
-                        "property": prop_id,
-                        "path": f"object_types[{type_id}]"
-                                f".properties[{prop_id}].type",
-                        "before": before_prop.get("type"),
-                        "after": after_prop.get("type"),
-                        "reason": f"对象类型 {display_name}（{type_id}）属性 "
-                                  f"{prop_name}（{prop_id}）类型由 "
-                                  f"{before_prop.get('type')} 改为 "
-                                  f"{after_prop.get('type')}，既有数据可能"
-                                  "不兼容，需专门评审"})
+                    add("property_type_changed", "object_types", type_id,
+                        display_name,
+                        f"object_types[{type_id}]"
+                        f".properties[{prop_id}].type",
+                        before_prop.get("type"), after_prop.get("type"),
+                        f"对象类型 {display_name}（{type_id}）属性 "
+                        f"{prop_name}（{prop_id}）类型由 "
+                        f"{before_prop.get('type')} 改为 "
+                        f"{after_prop.get('type')}，既有数据可能"
+                        "不兼容，需专门评审",
+                        object_type=type_id, prop=prop_id)
+
+        # ---- 链接 ----
+        before_links = by_id(before_ontology.get("link_types"))
+        after_links = by_id(after_ontology.get("link_types"))
+        backing_keys = ("kind", "from_property", "to_property",
+                        "table", "from_column", "to_column")
+        for link_id in sorted(before_links):
+            before = before_links[link_id]
+            after = after_links.get(link_id)
+            if after is None:
+                add("link_type_removed", "link_types", link_id, link_id,
+                    f"link_types[{link_id}]", link_id, None,
+                    f"链接 {link_id} 被删除，按它遍历/查询的消费者"
+                    "将失效，需专门评审")
+                continue
+            for side in ("from", "to"):
+                b_side = before.get(side) or {}
+                a_side = after.get(side) or {}
+                if b_side.get("type") != a_side.get("type"):
+                    add("link_endpoint_changed", "link_types", link_id,
+                        link_id, f"link_types[{link_id}].{side}.type",
+                        b_side.get("type"), a_side.get("type"),
+                        f"链接 {link_id} 的 {side} 端对象类型由 "
+                        f"{b_side.get('type')} 改为 {a_side.get('type')}，"
+                        "链接语义全变，需专门评审")
+                if b_side.get("api") != a_side.get("api"):
+                    add("link_api_changed", "link_types", link_id, link_id,
+                        f"link_types[{link_id}].{side}.api",
+                        b_side.get("api"), a_side.get("api"),
+                        f"链接 {link_id} 的 {side} 端 api 名由 "
+                        f"{b_side.get('api')} 改为 {a_side.get('api')}，"
+                        "按旧名调用的消费者将失效，需专门评审")
+            if before.get("cardinality") != after.get("cardinality"):
+                add("link_cardinality_changed", "link_types", link_id,
+                    link_id, f"link_types[{link_id}].cardinality",
+                    before.get("cardinality"), after.get("cardinality"),
+                    f"链接 {link_id} 基数由 {before.get('cardinality')} "
+                    f"改为 {after.get('cardinality')}，遍历结果形状"
+                    "将变，需专门评审")
+            b_backing = {k: (before.get("backing") or {}).get(k)
+                         for k in backing_keys}
+            a_backing = {k: (after.get("backing") or {}).get(k)
+                         for k in backing_keys}
+            if b_backing != a_backing:
+                add("link_backing_changed", "link_types", link_id, link_id,
+                    f"link_types[{link_id}].backing",
+                    b_backing, a_backing,
+                    f"链接 {link_id} 连接键（backing 语义键）变更，"
+                    "遍历将按新键解析、结果可能全变，需专门评审")
+
+        # ---- 动作 ----
+        before_actions = by_id(before_ontology.get("action_types"))
+        after_actions = by_id(after_ontology.get("action_types"))
+        for action_id in sorted(before_actions):
+            before = before_actions[action_id]
+            display_name = before.get("display_name") or action_id
+            after = after_actions.get(action_id)
+            if after is None:
+                add("action_type_removed", "action_types", action_id,
+                    display_name, f"action_types[{action_id}]",
+                    action_id, None,
+                    f"动作 {display_name}（{action_id}）被删除，"
+                    "调用方将失效，需专门评审")
+                continue
+            display_name = after.get("display_name") or display_name
+            if before.get("target_type") != after.get("target_type"):
+                add("action_target_changed", "action_types", action_id,
+                    display_name,
+                    f"action_types[{action_id}].target_type",
+                    before.get("target_type"), after.get("target_type"),
+                    f"动作 {display_name}（{action_id}）目标类型由 "
+                    f"{before.get('target_type')} 改为 "
+                    f"{after.get('target_type')}，需专门评审")
+            before_params = by_id(before.get("parameters"))
+            after_params = by_id(after.get("parameters"))
+            for param_id in sorted(before_params):
+                b_param = before_params[param_id]
+                a_param = after_params.get(param_id)
+                path = (f"action_types[{action_id}]"
+                        f".parameters[{param_id}]")
+                if a_param is None:
+                    add("action_parameter_removed", "action_types",
+                        action_id, display_name, path,
+                        b_param.get("type"), None,
+                        f"动作 {display_name}（{action_id}）参数 "
+                        f"{param_id} 被删除，传该参数的调用方契约"
+                        "被改，需专门评审", prop=param_id)
+                    continue
+                if b_param.get("type") != a_param.get("type"):
+                    add("action_parameter_type_changed", "action_types",
+                        action_id, display_name, f"{path}.type",
+                        b_param.get("type"), a_param.get("type"),
+                        f"动作 {display_name}（{action_id}）参数 "
+                        f"{param_id} 类型由 {b_param.get('type')} 改为 "
+                        f"{a_param.get('type')}，需专门评审",
+                        prop=param_id)
+                if not b_param.get("required") and a_param.get("required"):
+                    add("action_parameter_required_tightened",
+                        "action_types", action_id, display_name,
+                        f"{path}.required", False, True,
+                        f"动作 {display_name}（{action_id}）参数 "
+                        f"{param_id} 由可选变为必填，旧调用方请求"
+                        "将被拒，需专门评审", prop=param_id)
+            for param_id in sorted(set(after_params) - set(before_params)):
+                if after_params[param_id].get("required"):
+                    add("action_parameter_required_tightened",
+                        "action_types", action_id, display_name,
+                        f"action_types[{action_id}]"
+                        f".parameters[{param_id}].required",
+                        None, True,
+                        f"动作 {display_name}（{action_id}）新增必填"
+                        f"参数 {param_id}，旧调用方请求将被拒，"
+                        "需专门评审", prop=param_id)
+            removed_criteria = sorted(
+                set(before.get("submission_criteria") or [])
+                - set(after.get("submission_criteria") or []))
+            for ref in removed_criteria:
+                add("action_submission_criteria_removed", "action_types",
+                    action_id, display_name,
+                    f"action_types[{action_id}].submission_criteria",
+                    ref, None,
+                    f"动作 {display_name}（{action_id}）提交条件 "
+                    f"{ref} 被拿掉，守卫静默消失，需专门评审")
+            b_targets = sorted({op.get("property")
+                                for op in before.get("edit_ops") or []
+                                if isinstance(op, dict)
+                                and op.get("property")})
+            a_targets = sorted({op.get("property")
+                                for op in after.get("edit_ops") or []
+                                if isinstance(op, dict)
+                                and op.get("property")})
+            if b_targets != a_targets:
+                add("action_edit_targets_changed", "action_types",
+                    action_id, display_name,
+                    f"action_types[{action_id}].edit_ops",
+                    b_targets, a_targets,
+                    f"动作 {display_name}（{action_id}）写入属性集合"
+                    f"由 {b_targets} 改为 {a_targets}，动作契约"
+                    "变更，需专门评审")
+            b_limit = before.get("cumulative_limit")
+            a_limit = after.get("cumulative_limit")
+            if isinstance(b_limit, dict) and (
+                    not isinstance(a_limit, dict)
+                    or b_limit.get("property") != a_limit.get("property")
+                    or b_limit.get("approval_param")
+                    != a_limit.get("approval_param")):
+                add("action_cumulative_limit_removed", "action_types",
+                    action_id, display_name,
+                    f"action_types[{action_id}].cumulative_limit",
+                    {k: b_limit.get(k)
+                     for k in ("property", "approval_param")},
+                    ({k: a_limit.get(k)
+                      for k in ("property", "approval_param")}
+                     if isinstance(a_limit, dict) else None),
+                    f"动作 {display_name}（{action_id}）累计上限守卫"
+                    "被拿掉或换对象，需专门评审")
+
+        # ---- 规则 ----
+        before_rule_map = by_id(before_rules)
+        after_rule_map = by_id(after_rules)
+        for rule_id in sorted(before_rule_map):
+            before = before_rule_map[rule_id]
+            display_name = before.get("display_name") or rule_id
+            after = after_rule_map.get(rule_id)
+            if after is None:
+                add("rule_removed", "rules", rule_id, display_name,
+                    f"rules[{rule_id}]", rule_id, None,
+                    f"规则 {display_name}（{rule_id}）被删除，"
+                    "守卫/判定将消失，需专门评审")
+                continue
+            display_name = after.get("display_name") or display_name
+            if before.get("kind", "validation") != after.get(
+                    "kind", "validation"):
+                add("rule_kind_changed", "rules", rule_id, display_name,
+                    f"rules[{rule_id}].kind",
+                    before.get("kind", "validation"),
+                    after.get("kind", "validation"),
+                    f"规则 {display_name}（{rule_id}）kind 由 "
+                    f"{before.get('kind', 'validation')} 改为 "
+                    f"{after.get('kind', 'validation')}，消费方式"
+                    "将变，需专门评审")
+            b_output = {k: (before.get("output") or {}).get(k)
+                        for k in ("writes", "hit_policy")}
+            a_output = {k: (after.get("output") or {}).get(k)
+                        for k in ("writes", "hit_policy")}
+            if b_output != a_output:
+                add("rule_output_changed", "rules", rule_id, display_name,
+                    f"rules[{rule_id}].output", b_output, a_output,
+                    f"规则 {display_name}（{rule_id}）output "
+                    "（writes/hit_policy）变更，下游按旧口径读"
+                    "将错，需专门评审")
+            def bindings_by_alias(rule):
+                return {b["alias"]: b
+                        for b in rule.get("bindings") or []
+                        if isinstance(b, dict) and b.get("alias")}
+            before_bindings = bindings_by_alias(before)
+            after_bindings = bindings_by_alias(after)
+            for alias in sorted(before_bindings):
+                b_bind = before_bindings[alias]
+                a_bind = after_bindings.get(alias)
+                b_ref = (b_bind.get("object_type"),
+                         b_bind.get("property"))
+                a_ref = ((a_bind.get("object_type"),
+                          a_bind.get("property"))
+                         if a_bind else None)
+                if a_ref != b_ref:
+                    add("rule_binding_changed", "rules", rule_id,
+                        display_name,
+                        f"rules[{rule_id}].bindings[{alias}]",
+                        list(b_ref),
+                        list(a_ref) if a_ref else None,
+                        f"规则 {display_name}（{rule_id}）绑定 "
+                        f"{alias} 被删或改绑，表达式含义将变，"
+                        "需专门评审", prop=alias)
+
+        # ---- 派生属性（两边都走 definitions_for 展开：
+        # 缺键 = 兼容默认声明，显式空数组 = 真没有）----
+        before_derived = by_id(
+            derived_props.definitions_for(before_ontology))
+        after_derived = by_id(
+            derived_props.definitions_for(after_ontology))
+        for derived_id in sorted(before_derived):
+            before = before_derived[derived_id]
+            display_name = before.get("display_name") or derived_id
+            after = after_derived.get(derived_id)
+            if after is None:
+                add("derived_property_removed", "derived_properties",
+                    derived_id, display_name,
+                    f"derived_properties[{derived_id}]",
+                    derived_id, None,
+                    f"派生属性 {display_name}（{derived_id}）被删除，"
+                    "按它读数的消费者将失效，需专门评审",
+                    object_type=before.get("object_type"))
+                continue
+            display_name = after.get("display_name") or display_name
+            if before.get("function_ref") != after.get("function_ref"):
+                add("derived_function_changed", "derived_properties",
+                    derived_id, display_name,
+                    f"derived_properties[{derived_id}].function_ref",
+                    before.get("function_ref"), after.get("function_ref"),
+                    f"派生属性 {display_name}（{derived_id}）公式函数"
+                    f"由 {before.get('function_ref')} 改为 "
+                    f"{after.get('function_ref')}，同名指标含义全变，"
+                    "需专门评审",
+                    object_type=after.get("object_type"))
+            if before.get("object_type") != after.get("object_type"):
+                add("derived_object_type_changed", "derived_properties",
+                    derived_id, display_name,
+                    f"derived_properties[{derived_id}].object_type",
+                    before.get("object_type"), after.get("object_type"),
+                    f"派生属性 {display_name}（{derived_id}）所属类型"
+                    f"由 {before.get('object_type')} 改为 "
+                    f"{after.get('object_type')}，原类型消费者将"
+                    "读不到，需专门评审",
+                    object_type=after.get("object_type"))
+            b_type = {k: before.get(k) for k in ("type", "unit")}
+            a_type = {k: after.get(k) for k in ("type", "unit")}
+            if b_type != a_type:
+                add("derived_type_changed", "derived_properties",
+                    derived_id, display_name,
+                    f"derived_properties[{derived_id}].type",
+                    b_type, a_type,
+                    f"派生属性 {display_name}（{derived_id}）类型/单位"
+                    f"由 {b_type} 改为 {a_type}，消费者按旧量纲读"
+                    "将错，需专门评审",
+                    object_type=after.get("object_type"))
+            if before.get("breakdown_key") != after.get("breakdown_key"):
+                add("derived_breakdown_key_changed", "derived_properties",
+                    derived_id, display_name,
+                    f"derived_properties[{derived_id}].breakdown_key",
+                    before.get("breakdown_key"),
+                    after.get("breakdown_key"),
+                    f"派生属性 {display_name}（{derived_id}）明细键"
+                    f"由 {before.get('breakdown_key')} 改为 "
+                    f"{after.get('breakdown_key')}，读明细的消费者"
+                    "将失效，需专门评审",
+                    object_type=after.get("object_type"))
+            def inputs_by_alias(item):
+                return {i["alias"]: i for i in item.get("inputs") or []
+                        if isinstance(i, dict) and i.get("alias")}
+            before_inputs = inputs_by_alias(before)
+            after_inputs = inputs_by_alias(after)
+            for alias in sorted(before_inputs):
+                b_input = before_inputs[alias]
+                a_input = after_inputs.get(alias)
+                b_ref = {k: b_input.get(k) for k in
+                         ("object_type", "cardinality", "match")}
+                a_ref = ({k: a_input.get(k) for k in
+                          ("object_type", "cardinality", "match")}
+                         if a_input else None)
+                if a_ref != b_ref:
+                    add("derived_input_changed", "derived_properties",
+                        derived_id, display_name,
+                        f"derived_properties[{derived_id}]"
+                        f".inputs[{alias}]",
+                        b_ref, a_ref,
+                        f"派生属性 {display_name}（{derived_id}）输入 "
+                        f"{alias} 被删或改绑，求值将按空/新输入走"
+                        "中性口径、分数静默变味，需专门评审",
+                        object_type=after.get("object_type"),
+                        prop=alias)
+
+        out.sort(key=lambda b: (b["section"], b["id"], b["kind"],
+                                b["path"]))
         return out
 
     def draft_diff(self):
@@ -1266,8 +1571,8 @@ class Store:
                     "sections": sections, "meta_changes": meta,
                     "function_changes": function_changes,
                     "breaking_changes": self._breaking_changes(
-                        self.ontology.get("object_types"),
-                        self._draft_ontology.get("object_types"))}
+                        self.ontology, self._draft_ontology,
+                        self.rules, self._draft_rules)}
 
     def _save_draft(self):
         self.db.save_draft(self._draft_ontology, self._draft_rules)
@@ -1654,8 +1959,8 @@ class Store:
             if errors:
                 raise ValidationError("发布校验失败，未发布", errors)
             breaking = self._breaking_changes(
-                self.ontology.get("object_types"),
-                self._draft_ontology.get("object_types"))
+                self.ontology, self._draft_ontology,
+                self.rules, self._draft_rules)
             if breaking and acknowledge_breaking is not True:
                 raise ValidationError(
                     "存在破坏性变更，需显式确认后发布，未发布",

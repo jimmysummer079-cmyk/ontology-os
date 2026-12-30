@@ -136,8 +136,10 @@ class FunctionStoreTest(unittest.TestCase):
         self.store.add_draft_function(make_function(source, **fn_overrides))
         self.store.update_draft_action_type(
             action_id, {"function_ref": "fn_escalate", "edit_ops": None})
+        # edit_ops 改为 function_ref 属写入集合变更，显式确认破坏性变更
         return self.store.publish("函数版", actor="alice",
-                                  function_diff_ack=True)
+                                  function_diff_ack=True,
+                                  acknowledge_breaking=True)
 
     def test_publish_requires_diff_ack_and_shows_hash(self):
         self.store.add_draft_function(make_function())
@@ -222,7 +224,8 @@ class FunctionStoreTest(unittest.TestCase):
             store.update_draft_action_type(
                 "escalate_po",
                 {"function_ref": "fn_escalate", "edit_ops": None})
-            store.publish("x", actor="alice", function_diff_ack=True)
+            store.publish("x", actor="alice", function_diff_ack=True,
+                          acknowledge_breaking=True)
             with self.assertRaises(ActionRejected):
                 store.apply_action("escalate_po", "PO-2026-001", {}, "alice")
 

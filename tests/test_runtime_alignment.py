@@ -19,7 +19,9 @@ def draft_action(store, action_id):
 def publish_action(store, action_id, **patch):
     action = {**draft_action(store, action_id), **patch}
     store.update_draft_action_type(action_id, action)
-    return store.publish(f"P0-2 test {action_id}")
+    # target_type 变更属破坏性变更，测试里显式确认后发布
+    return store.publish(f"P0-2 test {action_id}",
+                         acknowledge_breaking=True)
 
 
 class TestSubmissionCriteriaDynamic(unittest.TestCase):

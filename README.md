@@ -147,7 +147,9 @@ MCP 网关（只读工具 + 动作提议 + 审批，写不直改数据）见
 | `GET /api/decision-tables/demo` | 决策表演示表 + 中文投影 + warning |
 | `POST /api/decision-tables/try` `{context, hit_policy}` | 演示表试跑（first/collect，带中文命中解释） |
 | `POST /api/decision-tables/evaluate` `{table, context}` | 任意决策表试跑（config 权限，表有行列上限） |
+| `POST /api/ask` `{question}` | 智能问数：规则解析自然语言问题，带口径与出处回答，解析不了明确说不懂 |
 | `GET /api/workbench` | 延期队列（标记 + 风险分/齐套率） |
+| `GET /api/equipment-maintenance` | 样例②设备维护故障队列（种子版） |
 | `GET /api/cargo-tracking?q=` | 样例④货在哪聚合 + 待决策队列 |
 | `GET /api/inventory-balance?q=` | 样例③各仓库存/缺口/富余 + 调拨建议（见 docs/inventory-transfer-walkthrough.md） |
 | `POST /api/inventory-balance/transfers` | 建调拨草稿（执行走 `POST /api/actions/execute_transfer` 规则门禁） |
@@ -163,6 +165,9 @@ MCP 网关（只读工具 + 动作提议 + 审批，写不直改数据）见
 | `POST/DELETE /api/draft/link-types[/<id>]` | 草稿链接增删 |
 | `POST/PUT/DELETE /api/draft/rules[/<id>]` | 草稿规则增改删 |
 | `PUT /api/draft/action-types/<id>` | 草稿动作定义编辑 |
+| `POST/PUT/DELETE /api/draft/derived-properties[/<id>]` | 草稿派生属性声明增改删（发布后运行时按声明求值） |
+| `POST /api/csv-import/preview` `{object_type, csv_text, mapping}` | CSV 导入映射预览 + 逐行校验（config 权限） |
+| `POST /api/csv-import` `{object_type, csv_text, mapping, mode}` | CSV 导入有效行（config 权限，只导校验通过的行） |
 | `GET /api/definitions/versions` | 版本列表 + 已发布指针 + 草稿脏标记 |
 | `GET /api/definitions/diff` | 草稿 vs 已发布差异（发布弹窗展示新增/删除/字段级变更，`breaking_changes` 单列破坏性变更，无则空列表） |
 | `POST /api/definitions/publish` `{note, acknowledge_breaking}` | 校验并发布草稿为新版本；含破坏性变更（改主键/删属性等，见 diff 的 `breaking_changes`）须带 `acknowledge_breaking: true` 显式确认，否则 422 |
@@ -217,7 +222,8 @@ make test        # 或 python3 -m unittest discover -s tests -v
 越权、定义驱动动作、发布校验（绑定/样例/edit_ops）、事务一致性（提交失败
 内存与库不分叉）、通用链接遍历、AI 起草、物化规划器、规则样例同步、
 链接连接键、改期防绕过/状态机/幂等、对象集与界面、决策表、货在哪、
-全局搜索/审计导出/发布差异、智能问数、派生属性声明化、设备维护样例。
+全局搜索/审计导出/发布差异、智能问数、派生属性声明化、设备维护样例、
+CSV 数据导入、库存调拨样例、内嵌走查引导。
 2026-12-29 实测：**294 tests OK**；服务冒烟（首页/health demo-loopback）通过。
 
 ## 与完整愿景的差距（诚实标注）

@@ -195,9 +195,13 @@ class TestDraftDiff(unittest.TestCase):
             self.store.delete_draft_link_type(link_id)
         self.store.delete_draft_object_type("purchase_order")
         breaking = self.store.draft_diff()["breaking_changes"]
+        # 连带删除的链接一并列出，不去重合并；按 section/id/kind 排序
         self.assertEqual([b["kind"] for b in breaking],
-                         ["object_type_removed"])
-        self.assertEqual(breaking[0]["object_type"], "purchase_order")
+                         ["link_type_removed"] * 4
+                         + ["object_type_removed"])
+        self.assertEqual(breaking[-1]["object_type"], "purchase_order")
+        self.assertEqual(breaking[-1]["section"], "object_types")
+        self.assertEqual(breaking[-1]["id"], "purchase_order")
 
     def test_breaking_marker_in_frontend_source(self):
         source = (Path(__file__).resolve().parent.parent
@@ -243,6 +247,233 @@ class TestDraftDiff(unittest.TestCase):
         result = self.store.publish("改显示名")
         self.assertEqual(result["breaking_changes"], [])
         self.assertEqual(result["version"]["note"], "改显示名")
+
+class TestBreakingCoverage(unittest.TestCase):
+    """覆盖面扩展口径：认引用/语义静默失效与守卫移除，不认业务调参。"""
+
+    def kinds_after(self, mutate):
+        store = Store()
+        try:
+            mutate(store)
+            return [b["kind"]
+                    for b in store.draft_diff()["breaking_changes"]]
+        finally:
+            store.close()
+
+    @staticmethod
+    def draft_item(store, section, item_id):
+        return next(x for x in store._draft_ontology[section]
+                    if x["id"] == item_id)
+
+    def test_link_breaking_kinds(self):
+        cases = {
+            "link_type_removed": lambda s: s.delete_draft_link_type(
+                "po_supplier"),
+            "link_endpoint_changed": lambda s: self.draft_item(
+                s, "link_types", "po_supplier")["to"].update(
+                    type="material"),
+            "link_api_changed": lambda s: self.draft_item(
+                s, "link_types", "po_supplier")["from"].update(
+                    api="vendor"),
+            "link_cardinality_changed": lambda s: self.draft_item(
+                s, "link_types", "po_supplier").update(
+                    cardinality="one_to_one"),
+            "link_backing_changed": lambda s: self.draft_item(
+                s, "link_types", "po_supplier")["backing"].update(
+                    from_property="supplier_code",
+                    to_property="supplier_code"),
+        }
+        for kind, mutate in cases.items():
+            with self.subTest(kind=kind):
+                self.assertEqual(self.kinds_after(mutate), [kind])
+
+    def test_action_breaking_kinds(self):
+        def action(store, action_id="expedite_po"):
+            return self.draft_item(store, "action_types", action_id)
+
+        cases = {
+            "action_type_removed": lambda s: s._draft_ontology[
+                "action_types"].remove(action(s)),
+            "action_target_changed": lambda s: action(s).update(
+                target_type="supplier"),
+            "action_parameter_removed": lambda s: action(s).update(
+                parameters=[]),
+            "action_parameter_type_changed": lambda s: action(s)[
+                "parameters"][0].update(type="integer"),
+            "action_parameter_required_tightened": lambda s: action(s)[
+                "parameters"][0].update(required=True),
+            "action_submission_criteria_removed": lambda s: action(s).update(
+                submission_criteria=[]),
+            "action_edit_targets_changed": lambda s: action(s).update(
+                edit_ops=action(s)["edit_ops"][:1]),
+            "action_cumulative_limit_removed": lambda s: action(
+                s, "reschedule_po").pop("cumulative_limit"),
+        }
+        for kind, mutate in cases.items():
+            with self.subTest(kind=kind):
+                self.assertEqual(self.kinds_after(mutate), [kind])
+        # 新增 required 参数同样算收紧契约
+        self.assertEqual(
+            self.kinds_after(lambda s: action(s)["parameters"].append(
+                {"id": "approval_code", "required": True,
+                 "type": "string"})),
+            ["action_parameter_required_tightened"])
+
+    def test_rule_breaking_kinds(self):
+        def rule(store, rule_id="reschedule_within_7d"):
+            return next(r for r in store._draft_rules
+                        if r["id"] == rule_id)
+
+        cases = {
+            "rule_removed": lambda s: s.delete_draft_rule(
+                "reschedule_within_7d"),
+            "rule_kind_changed": lambda s: rule(s).update(
+                kind="decision"),
+            "rule_output_changed": lambda s: rule(s)["output"].update(
+                writes="workbench.other_flag"),
+            "rule_binding_changed": lambda s: rule(s)["bindings"][1].update(
+                property="delay_days"),
+        }
+        for kind, mutate in cases.items():
+            with self.subTest(kind=kind):
+                self.assertEqual(self.kinds_after(mutate), [kind])
+
+    def test_tuning_is_not_breaking(self):
+        def rule(store):
+            return next(r for r in store._draft_rules
+                        if r["id"] == "reschedule_within_7d")
+
+        def action(store, action_id="expedite_po"):
+            return self.draft_item(store, "action_types", action_id)
+
+        cases = {
+            "规则表达式收紧": lambda s: rule(s).update(
+                expression="order.reschedule_days <= 5 and "
+                           "order.reschedule_days >= 0 and "
+                           "order.status != 'frozen'"),
+            "edit 公式调整": lambda s: action(s)["edit_ops"][0].update(
+                value_expr="target.expedite_count + 2"),
+            "链接 display 改名": lambda s: self.draft_item(
+                s, "link_types", "po_supplier")["from"].update(
+                    display="供货商"),
+            "backing 物理描述变更": lambda s: self.draft_item(
+                s, "link_types", "po_supplier")["backing"].update(
+                    column="erp_po_header.vendor_code"),
+            "新增 optional 参数": lambda s: action(s)["parameters"].append(
+                {"id": "cc", "required": False, "type": "string"}),
+            "新增提交条件": lambda s: action(s).update(
+                submission_criteria=action(s)["submission_criteria"]
+                + ["rule:escalation_required"]),
+            "累计上限数值调整": lambda s: action(
+                s, "reschedule_po")["cumulative_limit"].update(max_days=5),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(self.kinds_after(mutate), [])
+
+    def test_derived_breaking_kinds(self):
+        def derived(store, derived_id="delay_risk_score"):
+            return next(d for d in store._draft_ontology[
+                "derived_properties"] if d["id"] == derived_id)
+
+        cases = {
+            "derived_property_removed": lambda s: (
+                s.delete_draft_derived_property("kit_rate")),
+            "derived_function_changed": lambda s: derived(s).update(
+                function_ref="kit_rate"),
+            "derived_object_type_changed": lambda s: derived(s).update(
+                object_type="supplier"),
+            "derived_type_changed": lambda s: derived(s).update(
+                unit="比例"),
+            "derived_breakdown_key_changed": lambda s: derived(s).update(
+                breakdown_key="risk_detail"),
+            "derived_input_changed": lambda s: derived(s).update(
+                inputs=[i for i in derived(s)["inputs"]
+                        if i["alias"] != "supplier"]),
+        }
+        for kind, mutate in cases.items():
+            with self.subTest(kind=kind):
+                self.assertEqual(self.kinds_after(mutate), [kind])
+
+    def test_derived_tuning_is_not_breaking(self):
+        def derived(store, derived_id="delay_risk_score"):
+            return next(d for d in store._draft_ontology[
+                "derived_properties"] if d["id"] == derived_id)
+
+        cases = {
+            "权重调整": lambda s: derived(s)["parameters"].update(
+                delay_weight=0),
+            "include 开关": lambda s: derived(
+                s, "kit_rate")["parameters"].update(
+                    include_inventory=False),
+            "display 改名": lambda s: derived(s).update(
+                display_name="风险指数"),
+            "新增 input alias": lambda s: derived(s)["inputs"].append(
+                {"alias": "extra", "object_type": "supplier",
+                 "cardinality": "one",
+                 "match": {"supplier_code": "supplier_code"}}),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(self.kinds_after(mutate), [])
+
+    def test_derived_missing_key_defaults_boundary(self):
+        # 缺键 = 兼容默认两条；显式空数组 = 真没有
+        store = Store()
+        try:
+            before = {k: v for k, v in store.ontology.items()
+                      if k != "derived_properties"}
+            after = dict(before, derived_properties=[])
+            breaking = Store._breaking_changes(before, after)
+            self.assertEqual(
+                [(b["id"], b["kind"]) for b in breaking],
+                [("delay_risk_score", "derived_property_removed"),
+                 ("kit_rate", "derived_property_removed")])
+            # 反过来：空数组 -> 缺键（恢复默认）是新增，不报
+            self.assertEqual(Store._breaking_changes(after, before), [])
+            # 两边都缺键：无变更
+            self.assertEqual(Store._breaking_changes(before, before), [])
+        finally:
+            store.close()
+
+    def test_delete_derived_publish_gate(self):
+        store = Store()
+        try:
+            store.delete_draft_derived_property("kit_rate")
+            version_before = store.published_version_id
+            with self.assertRaises(ValidationError):
+                store.publish("下线齐套率")
+            self.assertEqual(store.published_version_id, version_before)
+            result = store.publish("下线齐套率",
+                                   acknowledge_breaking=True)
+            self.assertEqual(
+                [b["kind"] for b in result["breaking_changes"]],
+                ["derived_property_removed"])
+            self.assertIn(
+                "derived_property_removed:"
+                "derived_properties[kit_rate]",
+                result["version"]["note"])
+        finally:
+            store.close()
+
+    def test_delete_link_publish_gate(self):
+        store = Store()
+        try:
+            store.delete_draft_link_type("po_supplier")
+            version_before = store.published_version_id
+            with self.assertRaises(ValidationError):
+                store.publish("删供应商链接")
+            self.assertEqual(store.published_version_id, version_before)
+            self.assertTrue(store.draft_dirty())
+            result = store.publish("删供应商链接",
+                                   acknowledge_breaking=True)
+            self.assertEqual(
+                [b["kind"] for b in result["breaking_changes"]],
+                ["link_type_removed"])
+            self.assertIn("link_type_removed:link_types[po_supplier]",
+                          result["version"]["note"])
+        finally:
+            store.close()
 
 
 class TestHttpUserFacing(unittest.TestCase):
